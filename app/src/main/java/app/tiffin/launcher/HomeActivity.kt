@@ -1069,7 +1069,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     }
 
     private var assistantName: String? = null
-    override fun assistant(): String? = (assistantName ?: (Assistants.chosen(this, store, drawer.model)?.label ?: "").also { assistantName = it }).ifEmpty { null }
+    override fun assistant(): String? = if (ApiKey.isSet(store)) "Claude" else (assistantName ?: (Assistants.chosen(this, store, drawer.model)?.label ?: "").also { assistantName = it }).ifEmpty { null }
 
     override fun onPauseWork(on: Boolean) { if (!Profiles.pause(this, on)) toast("Android didn't allow that") }
 
@@ -1480,7 +1480,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
                     ?.setPrimaryClip(android.content.ClipData.newPlainText("Answer", h.copy))
                 toast("Copied")
             }
-            is Hit.Ask -> Assistants.chosen(this, store, drawer.model)?.let { Assistants.send(this, it, h.query) }
+            is Hit.Ask -> if (ApiKey.isSet(store)) { drawer.close(true); openAi(); ai.ask(h.query) } else Assistants.chosen(this, store, drawer.model)?.let { Assistants.send(this, it, h.query) }
             is Hit.App -> { store.bumpLaunch(h.e.useKey); AppRepo.launch(this, h.e, null) }
             is Hit.Person -> launchFirst(Intent(Intent.ACTION_VIEW, h.uri))
             is Hit.Web -> {

@@ -6,7 +6,7 @@ import org.json.JSONObject
 
 /** Everything Tiffin remembers, as one file the user keeps. Widgets are left out: Android ties them to one install. */
 object Backup {
-    private val skip = setOf("weather", "rates", "ratesTs", "drawerSpot", "counts", "feed", "feedTs", "recentPrompts")
+    private val skip = setOf("weather", "rates", "ratesTs", "drawerSpot", "counts", "feed", "feedTs", "recentPrompts", ApiKey.PREF)
 
     fun write(ctx: Context): String {
         val out = JSONObject()

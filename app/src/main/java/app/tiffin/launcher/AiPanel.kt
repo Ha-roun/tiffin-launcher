@@ -25,6 +25,9 @@ class AiPanel(private val act: HomeActivity) : SidePanel(act, false) {
     private val reading = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
     private var target: AppEntry? = null
     private var loading = false
+    private val chat = Chat(store)
+    private var answer = ""
+    private val answerBox = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; visibility = GONE }
 
     private val input = EditText(act).apply {
         background = null
@@ -43,7 +46,7 @@ class AiPanel(private val act: HomeActivity) : SidePanel(act, false) {
         gravity = Gravity.CENTER; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
         setPadding(act.dpi(18), 0, act.dpi(18), 0)
         background = ripple(0x33000000, rect(ACCENT, act.dp(21f)))
-        setOnClickListener { target?.let { send(it) } }
+        setOnClickListener { if (ApiKey.isSet(store)) ask(input.text.toString()) else target?.let { send(it) } }
     }
 
     init {
@@ -63,6 +66,7 @@ class AiPanel(private val act: HomeActivity) : SidePanel(act, false) {
         bar.addView(sendLabel, LinearLayout.LayoutParams(-2, act.dpi(42)))
         box.addView(bar, LinearLayout.LayoutParams(-1, -2))
         col.addView(box, LinearLayout.LayoutParams(-1, -2))
+        col.addView(answerBox, LinearLayout.LayoutParams(-1, -2))
         col.addView(apps, LinearLayout.LayoutParams(-1, -2))
         col.addView(saved, LinearLayout.LayoutParams(-1, -2))
         col.addView(reading, LinearLayout.LayoutParams(-1, -2))
@@ -100,6 +104,68 @@ class AiPanel(private val act: HomeActivity) : SidePanel(act, false) {
         Assistants.send(act, e, s)
     }
 
+    // ---- answers on the page
+
+    /** Asks Claude here. A question asked while an answer is on the page carries on that chat. */
+    fun ask(question: String) {
+        val q = question.trim()
+        if (q.isEmpty()) return
+        hideKeyboard()
+        input.setText("")
+        store.addRecentPrompt(q)
+        answer = ""
+        showAnswer(q)
+        scroll.smoothScrollTo(0, 0)
+        val body = answerBox.findViewWithTag<TextView>("body")
+        val note = answerBox.findViewWithTag<TextView>("note")
+        chat.ask(q, object : Chat.Watcher {
+            override fun onText(s: String) { answer = s; body.visibility = VISIBLE; body.text = Marks.of(act, s); note.text = "Writing…" }
+            override fun onEnd(s: String, n: String?) {
+                answer = s
+                body.visibility = if (s.isEmpty()) GONE else VISIBLE
+                body.text = Marks.of(act, s)
+                note.text = n ?: ""
+                note.visibility = if (n == null) GONE else VISIBLE
+                // A question that failed goes back in the box, so it isn't lost.
+                if (s.isEmpty() && n != null && input.text.isEmpty()) input.setText(q)
+                buttons(q, n != null)
+            }
+        })
+        buttons(q)
+    }
+
+    private fun showAnswer(q: String) {
+        answerBox.removeAllViews()
+        answerBox.visibility = VISIBLE
+        input.hint = "Ask a follow-up"
+        answerBox.addView(head("Claude", "New chat") { chat.reset(); answerBox.visibility = GONE; answerBox.removeAllViews(); input.hint = "Ask anything" })
+        val card = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; background = GlassDrawable(look, act.dp(24f), true, act.dp(1f)); setPadding(act.dpi(18), act.dpi(16), act.dpi(18), act.dpi(10)) }
+        card.addView(text(act, q, 14f, withAlpha(look.text, 0xB0)).apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END; setPadding(0, 0, 0, act.dpi(10)) })
+        card.addView(text(act, "", 16f, look.text).apply { tag = "body"; visibility = GONE; setLineSpacing(0f, 1.2f); setTextIsSelectable(true) })
+        card.addView(text(act, "Thinking…", 13f, withAlpha(look.text, 0xA8)).apply { tag = "note"; setPadding(0, act.dpi(8), 0, act.dpi(4)); accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE })
+        card.addView(LinearLayout(act).apply { tag = "buttons"; orientation = LinearLayout.HORIZONTAL; setPadding(0, act.dpi(6), 0, 0); translationX = -act.dp(14f) })
+        answerBox.addView(card, LinearLayout.LayoutParams(-1, -2))
+    }
+
+    private fun buttons(q: String, failed: Boolean = false) {
+        val row = answerBox.findViewWithTag<LinearLayout>("buttons") ?: return
+        row.removeAllViews()
+        fun add(s: String, tap: () -> Unit) = row.addView(text(act, s, 14f, ACCENT, true).apply {
+            setPadding(act.dpi(14), act.dpi(9), act.dpi(14), act.dpi(9)); background = ripple(look.press, null, rect(-1, act.dp(18f))); setOnClickListener { tap() }
+        })
+        if (chat.busy) add("Stop") {
+            chat.stop()
+            answerBox.findViewWithTag<TextView>("note")?.apply { visibility = VISIBLE; text = "Stopped" }
+            buttons(q, true)
+        } else {
+            if (answer.isNotEmpty()) {
+                add("Copy") { act.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Answer", answer)) }
+                add("Share") { act.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, answer), null)) }
+            }
+            if (failed) add("Try again") { ask(q) }
+        }
+    }
+
     /** Brings the page up to date. Called as it starts to slide in. */
     fun refresh() {
         showApps(); showSaved(); showReading()
@@ -125,8 +191,9 @@ class AiPanel(private val act: HomeActivity) : SidePanel(act, false) {
         apps.removeAllViews()
         val list = Assistants.all(act, store, act.shelfModel)
         target = list.firstOrNull()
-        sendLabel.visibility = if (target == null) GONE else VISIBLE
-        sendLabel.text = "Send to ${target?.label}"
+        val own = ApiKey.isSet(store)
+        sendLabel.visibility = if (target == null && !own) GONE else VISIBLE
+        sendLabel.text = if (own) "Ask Claude" else "Send to ${target?.label}"
         sendLabel.maxWidth = act.dpi(170)
         apps.addView(head(if (list.isEmpty()) "No AI apps found. Move one to the AI shelf in the app drawer" else "Tap an app to send it there. Hold to make it the first choice"))
         val style = DrawerStyle(act, store, act.pal)
