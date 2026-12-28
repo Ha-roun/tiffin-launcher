@@ -33,18 +33,22 @@ fun widgetCells(ctx: Activity, p: AppWidgetProviderInfo): Pair<Int, Int> {
  * One UI style widget picker: apps in a list, each opening to its widgets with a preview image and the size in cells.
  * A widget's preview layout is drawn where it has one, else its preview image, else its app icon.
  */
-fun showWidgetPicker(act: Activity, pal: Pal, awm: AppWidgetManager, only: String? = null, name: String? = null, onPick: (AppWidgetProviderInfo) -> Unit) {
+fun showWidgetPicker(act: Activity, pal: Pal, awm: AppWidgetManager, only: String? = null, name: String? = null, user: android.os.UserHandle? = null, onPick: (AppWidgetProviderInfo) -> Unit) {
     val pm = act.packageManager
-    class Group(val pkg: String, val label: String, val widgets: List<AppWidgetProviderInfo>)
+    class Group(val key: String, val pkg: String, val label: String, val widgets: List<AppWidgetProviderInfo>)
     class Header(val g: Group, val count: Int, val open: Boolean)
 
-    val groups = awm.installedProviders.filter { only == null || it.provider.packageName == only }.groupBy { it.provider.packageName }.map { (pkg, list) ->
-        val label = try { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() } catch (_: Exception) { pkg }
-        Group(pkg, label, list.sortedBy { it.loadLabel(pm).lowercase() })
+    val me = android.os.Process.myUserHandle()
+    val every = act.getSystemService(android.content.pm.LauncherApps::class.java).profiles.flatMap { u -> try { awm.getInstalledProvidersForProfile(u) } catch (_: Exception) { emptyList() } }
+    val groups = every.filter { (only == null || it.provider.packageName == only) && (user == null || it.profile == user) }
+        .groupBy { it.provider.packageName to it.profile }.map { (who, list) ->
+        val (pkg, u) = who
+        val label = try { pm.getApplicationLabel(act.getSystemService(android.content.pm.LauncherApps::class.java).getApplicationInfo(pkg, 0, u)).toString() } catch (_: Exception) { pkg }
+        Group("$pkg@$u", pkg, if (u == me) label else "$label (work)", list.sortedBy { it.loadLabel(pm).lowercase() })
     }.sortedBy { it.label.lowercase() }
 
     val expanded = HashSet<String>()
-    if (only != null) expanded.add(only)
+    if (only != null) groups.forEach { expanded.add(it.key) }
     var rows: List<Any> = emptyList()
     var query = ""
     fun rebuild() {
@@ -54,7 +58,7 @@ fun showWidgetPicker(act: Activity, pal: Pal, awm: AppWidgetManager, only: Strin
             val ws = if (q.isEmpty() || g.label.lowercase().contains(q)) g.widgets
                 else g.widgets.filter { it.loadLabel(pm).lowercase().contains(q) }
             if (ws.isEmpty()) continue
-            val open = q.isNotEmpty() || g.pkg in expanded
+            val open = q.isNotEmpty() || g.key in expanded
             out.add(Header(g, ws.size, open))
             if (open) out.addAll(ws)
         }
@@ -72,6 +76,12 @@ fun showWidgetPicker(act: Activity, pal: Pal, awm: AppWidgetManager, only: Strin
     box.addView(holder, LinearLayout.LayoutParams(-1, act.dpi(48)).apply { bottomMargin = act.dpi(8) })
     val lv = ListView(act).apply { divider = null; isVerticalScrollBarEnabled = false; selector = android.graphics.drawable.ColorDrawable(0) }
     val h = (act.resources.displayMetrics.heightPixels * 0.62f).toInt()
+    // Android only lists work widgets that the app in charge of the work profile has allowed.
+    if (only == null && Profiles.work(act) != null && every.none { it.profile != me }) box.addView(text(act,
+        if (try { pm.getPackageInfo("net.typeblog.shelter", 0); true } catch (_: Exception) { false })
+            "To add work widgets, open Shelter, tap the work app and turn on Allow Widgets in Main Profile. They show up here after that."
+        else "Work widgets show up here once the app or company that manages your work profile allows them.",
+        13f, pal.onSurfaceVariant).apply { setPadding(act.dpi(4), act.dpi(2), act.dpi(4), act.dpi(10)) })
     box.addView(lv, LinearLayout.LayoutParams(-1, h))
 
     val previews = HashMap<String, Drawable?>()
@@ -100,7 +110,10 @@ fun showWidgetPicker(act: Activity, pal: Pal, awm: AppWidgetManager, only: Strin
                 img.setImageDrawable(try { p.loadIcon(act, 0) } catch (_: Exception) { null })
                 img.layoutParams = LinearLayout.LayoutParams(act.dpi(56), act.dpi(56))
             }
-            val imgBox = FrameLayout(act)
+            // Previews are see-through and drawn in black or in white, so they get a middle grey that shows both.
+            val imgBox = FrameLayout(act).apply {
+                if (pv != null) { background = rect(0xFF7B808C.toInt(), act.dp(12f)); setPadding(act.dpi(10), act.dpi(10), act.dpi(10), act.dpi(10)) }
+            }
             imgBox.addView(img, FrameLayout.LayoutParams(if (pv != null) -1 else act.dpi(56), if (pv != null) -2 else act.dpi(56)).apply { gravity = Gravity.CENTER })
             card.addView(imgBox, LinearLayout.LayoutParams(-1, -2))
             card.addView(text(act, p.loadLabel(pm), 15f, pal.onSurface, true).apply { setPadding(0, act.dpi(10), 0, 0); gravity = Gravity.CENTER })
@@ -116,9 +129,9 @@ fun showWidgetPicker(act: Activity, pal: Pal, awm: AppWidgetManager, only: Strin
     lv.setOnItemClickListener { _, _, i, _ ->
         when (val r = rows[i]) {
             is Header -> {
-                if (!expanded.remove(r.g.pkg)) expanded.add(r.g.pkg)
+                if (!expanded.remove(r.g.key)) expanded.add(r.g.key)
                 rebuild(); adapter.notifyDataSetChanged()
-                if (r.g.pkg in expanded) lv.post { lv.smoothScrollToPositionFromTop(i, 0, 200) }
+                if (r.g.key in expanded) lv.post { lv.smoothScrollToPositionFromTop(i, 0, 200) }
             }
             is AppWidgetProviderInfo -> { dialog?.dismiss(); onPick(r) }
         }

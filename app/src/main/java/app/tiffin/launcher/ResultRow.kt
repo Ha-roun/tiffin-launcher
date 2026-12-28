@@ -89,6 +89,12 @@ class ResultRow(ctx: Context, private val look: Look) : LinearLayout(ctx) {
                 initial.background = rect(TINTS[(h.name.hashCode() and 0x7FFFFFFF) % TINTS.size], context.dp(21f))
                 h.photo?.let { u -> Photos.load(context, u) { d -> if (hit === h) { icon.setImageDrawable(d); initial.visibility = GONE } } }
             }
+            is Hit.Ask -> {
+                title.text = h.query; sub.text = "Ask ${h.name}"
+                icon.setImageDrawable(Glyph("spark", ACCENT))
+                val i = context.dpi(9); icon.setPadding(i, i, i, i)
+                icon.background = rect(0x24A9CBFF, context.dp(21f))
+            }
             is Hit.Nothing, is Hit.Web -> {}
         }
         contentDescription = "${title.text}, ${sub.text}"

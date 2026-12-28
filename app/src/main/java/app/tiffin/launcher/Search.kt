@@ -19,6 +19,8 @@ sealed class Hit {
     class ShelfHit(val ui: ShelfUi) : Hit()
     class Person(val name: String, val uri: Uri, val photo: Uri?) : Hit()
     class Nothing(val query: String) : Hit()
+    /** Hand the words over to the user's AI assistant. */
+    class Ask(val query: String, val name: String) : Hit()
     /** Hand the search over to Google or the Play Store. */
     class Web(val query: String, val play: Boolean) : Hit()
 }
@@ -101,7 +103,8 @@ object Maths {
 /** Currency names, symbols and conversion with the launcher's own exchange rates (per US dollar). */
 object Money {
     val symbols = mapOf("USD" to "$", "EUR" to "€", "GBP" to "£", "JPY" to "¥", "NGN" to "₦", "INR" to "₹", "KRW" to "₩", "CNY" to "¥",
-        "GHS" to "₵", "KES" to "KSh ", "TRY" to "₺", "ILS" to "₪", "VND" to "₫", "PHP" to "₱", "UAH" to "₴", "RUB" to "₽")
+        "GHS" to "₵", "KES" to "KSh ", "TRY" to "₺", "ILS" to "₪", "VND" to "₫", "PHP" to "₱", "UAH" to "₴", "RUB" to "₽",
+        "AUD" to "A$", "NZD" to "NZ$", "CAD" to "C$", "HKD" to "HK$", "SGD" to "S$")
 
     private val words = mapOf("naira" to "NGN", "nairas" to "NGN", "dollar" to "USD", "dollars" to "USD", "bucks" to "USD", "euro" to "EUR", "euros" to "EUR",
         "pound" to "GBP", "pounds" to "GBP", "quid" to "GBP", "yen" to "JPY", "yuan" to "CNY", "rmb" to "CNY", "rupee" to "INR", "rupees" to "INR",
@@ -132,6 +135,12 @@ object Money {
 
     fun show(code: String, v: Double) = (symbols[code] ?: "$code ") + amount(v)
 
+    /** How much of [code] one unit of [base] buys. */
+    fun rate(rates: JSONObject, base: String, code: String): Double {
+        fun usd(c: String) = if (c == "USD") rates.optDouble("USD", 1.0) else rates.optDouble(c, Double.NaN)
+        return usd(code) / usd(base)
+    }
+
     private fun code(w: String, rates: JSONObject): String? {
         words[w]?.let { return it }
         val up = w.uppercase()
@@ -154,7 +163,7 @@ object Money {
         val base = rate(from)
         if (base.isNaN() || base == 0.0) return emptyList()
         val to = if (target.isNotEmpty()) code(target, rates) else null
-        val list = if (to != null) listOf(to) else (store.currencies.filter { it != from } + (if (from != "USD" && "USD" !in store.currencies) listOf("USD") else emptyList()))
+        val list = if (to != null) listOf(to) else (listOf(store.baseCurrency) + store.currencies).distinct().filter { it != from }.ifEmpty { listOf(if (from == "USD") "EUR" else "USD") }
         return list.mapNotNull { c ->
             val r = rate(c); if (r.isNaN()) return@mapNotNull null
             val v = n / base * r
@@ -218,7 +227,7 @@ object Search {
         apps.filter { !sure || it.second > 1 }
             .sortedWith(compareByDescending<Pair<AppEntry, Int>> { if (it.second in 3..4) 3 else it.second }
                 .thenByDescending { usage.rank(it.first.pkg) }.thenByDescending { it.second }.thenBy { it.first.label.lowercase() })
-            .take(12).forEach { out.add(Hit.App(it.first, model.shelf(model.shelfOf(it.first))?.name ?: "Utilities")) }
+            .take(12).forEach { out.add(Hit.App(it.first, model.shelf(model.shelfOf(it.first))?.name.let { s -> (if (it.first.work) "Work profile, " else "") + (s ?: "Utilities") })) }
         rows.filter { it.second > (if (sure) 1 else 0) }
             .sortedByDescending { it.second }.forEach { out.add(Hit.ShelfHit(it.first)) }
         return out

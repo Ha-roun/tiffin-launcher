@@ -40,6 +40,9 @@ class TileView(ctx: Context, private var look: Look) : View(ctx) {
         set(v) { if (field != v) { field = v; invalidate() } }
     var usage: String = ""
         set(v) { if (field != v) { field = v; invalidate() } }
+    /** A small dot by the icon: the app has a notification. */
+    var badge = false
+        set(v) { if (field != v) { field = v; invalidate() } }
     var pinned = false
         set(v) { if (field != v) { field = v; invalidate() } }
 
@@ -180,6 +183,7 @@ class TileView(ctx: Context, private var look: Look) : View(ctx) {
         val h = size / 2
         d.setBounds((cx - h).toInt(), (cy - h).toInt(), (cx + h).toInt(), (cy + h).toInt())
         d.draw(c)
+        if (badge) { fill.color = Badges.COLOR; c.drawCircle(cx + h * 0.78f, cy - h * 0.78f, context.dp(4.5f), fill) }
     }
 
     private fun drawContent(c: Canvas, m: Int) {
@@ -187,13 +191,16 @@ class TileView(ctx: Context, private var look: Look) : View(ctx) {
         when (m) {
             SMALL -> drawIcon(c, w / 2, h / 2, min(w, h) * 0.58f)
             MEDIUM, CENTRE -> {
-                val sz = if (m == CENTRE) context.dp(26f) else min(h * 0.46f, context.dp(40f))
-                val pad = context.dp(12f)
+                val sz = if (m == CENTRE) context.dp(26f) else min(min(h * 0.46f, w * 0.29f), context.dp(40f))
+                val pad = context.dp(if (m == MEDIUM && w < context.dp(120f)) 8f else 12f)
                 if (m == CENTRE && icon == null) drawPlus(c, pad + sz / 2, h / 2, sz) else drawIcon(c, pad + sz / 2, h / 2, sz)
                 val tx = pad + sz + context.dp(8f)
-                val size = 13f
+                var size = 13f
                 tp.typeface = Fonts.sansMedium; tp.textSize = sp(size)
                 val maxW = w - tx - pad * 0.6f
+                // A long name gets a little smaller before it is cut off.
+                val widest = label.split(' ').maxOf { tp.measureText(it) }
+                if (widest > maxW) { size = maxOf(10.5f, size * 0.97f * maxW / widest); tp.textSize = sp(size) }
                 val fm = tp.fontMetrics
                 val lh = fm.descent - fm.ascent
                 // wrap onto two lines at a word boundary instead of ellipsising ("Google Play")
@@ -235,7 +242,9 @@ class TileView(ctx: Context, private var look: Look) : View(ctx) {
 }
 
 /** What goes into the grid: a view that is [sx] columns by [sy] rows. */
-class BentoEntry(val key: String, val view: View, val sx: Int, val sy: Int, val reserved: Boolean = false, val widget: Boolean = false)
+class BentoEntry(val key: String, val view: View, val sx: Int, val sy: Int, val reserved: Boolean = false, val widget: Boolean = false,
+    /** Its place when the user arranges the home screen: column and row, or -1 for the first free spot. */
+    val col: Int = -1, val row: Int = -1)
 
 /** A 6-column grid that packs tiles of different sizes and glides them into new places. */
 class BentoView(ctx: Context) : ViewGroup(ctx) {
@@ -247,6 +256,16 @@ class BentoView(ctx: Context) : ViewGroup(ctx) {
     }
     private var slots = ArrayList<Slot>()
     private var pending: List<BentoEntry>? = null
+    /** True when every entry stays where the user put it; false packs them tightly by size. */
+    var arranged = false
+    /** Arranged only: this entry gets its place first, and the ones in its way move aside. */
+    var first: String? = null
+    /** How tall a cell can get, as a share of its width. */
+    var tallest = 1.12f
+    /** Shorter moves while something is being dragged. */
+    var quick = false
+    private var placed: Map<BentoEntry, FloatArray> = emptyMap()
+    private var placedRows = 1
     private var animator: ValueAnimator? = null
 
     fun setEntries(list: List<BentoEntry>, animate: Boolean) {
@@ -254,16 +273,17 @@ class BentoView(ctx: Context) : ViewGroup(ctx) {
         // Nothing to move when the same views keep the same sizes in the same order.
         val same = pending == null && list.size == slots.size && list.indices.all { i ->
             val a = list[i]; val b = slots[i].e
-            a.key == b.key && a.view === b.view && a.sx == b.sx && a.sy == b.sy
+            a.key == b.key && a.view === b.view && a.sx == b.sx && a.sy == b.sy && a.col == b.col && a.row == b.row
         }
-        if (same) return
+        if (same && arranged == wasArranged) return
         apply(list, animate)
     }
 
     private fun syncChildren(list: List<BentoEntry>) {
         val keep = list.map { it.view }.toSet()
         for (i in childCount - 1 downTo 0) if (getChildAt(i) !in keep) removeViewAt(i)
-        for (e in list) if (e.view.parent == null) addView(e.view)
+        // A tile can come from another page.
+        for (e in list) if (e.view.parent !== this) { (e.view.parent as? ViewGroup)?.removeView(e.view); addView(e.view) }
     }
 
     /**
@@ -309,15 +329,87 @@ class BentoView(ctx: Context) : ViewGroup(ctx) {
         return out to grid.size
     }
 
+    private var wasArranged = false
+    private val cellW get() = (width - gap * (COLS - 1)) / COLS
+    /** How many rows fit without squeezing the tiles. */
+    private val roomRows get() = ((height + gap) / (cellW * 0.98f + gap)).toInt().coerceAtLeast(3)
+    private var rowH = 1f
+    private var topY = 0f
+
+    /** Every entry where the user put it. Anything in the way, or without a place yet, goes to the nearest free spot. */
+    private fun arrange(list: List<BentoEntry>): Pair<Map<BentoEntry, FloatArray>, Int> {
+        val room = roomRows
+        val taken = Array(60) { BooleanArray(COLS) }
+        fun fits(c: Int, r: Int, sx: Int, sy: Int): Boolean {
+            if (c < 0 || r < 0 || c + sx > COLS || r + sy > taken.size) return false
+            for (y in r until r + sy) for (x in c until c + sx) if (taken[y][x]) return false
+            return true
+        }
+        val out = LinkedHashMap<BentoEntry, FloatArray>()
+        var rows = room
+        for (e in list.sortedBy { if (it.key == first) 0 else if (it.row >= 0) 1 else 2 }) {
+            val sx = e.sx.coerceAtMost(COLS)
+            var best: IntArray? = null
+            var limit = room
+            while (best == null) {
+                var far = Float.MAX_VALUE
+                for (r in 0..(limit - e.sy).coerceAtLeast(0)) for (c in 0..COLS - sx) {
+                    if (!fits(c, r, sx, e.sy)) continue
+                    val d = if (e.row < 0) r * 10f + c else (r - e.row) * (r - e.row) * 1.3f + (c - e.col) * (c - e.col)
+                    if (d < far) { far = d; best = intArrayOf(c, r) }
+                }
+                limit++
+            }
+            for (y in best[1] until best[1] + e.sy) for (x in best[0] until best[0] + sx) taken[y][x] = true
+            out[e] = floatArrayOf(best[0].toFloat(), best[1].toFloat())
+            rows = maxOf(rows, best[1] + e.sy)
+        }
+        return out to rows
+    }
+
+    /** Where everything is now, by key, as whole columns and rows: what gets saved when the user arranges things. */
+    fun cells(): Map<String, IntArray> {
+        val down = if (arranged) 0 else ((roomRows - placedRows) / 2).coerceAtLeast(0)
+        return placed.entries.associate { (e, p) -> e.key to intArrayOf(Math.round(p[0]).coerceIn(0, COLS - e.sx.coerceAtMost(COLS)), p[1].toInt() + down) }
+    }
+
+    /** The cell for something of this size whose top left corner is at x, y. */
+    fun cellAt(x: Float, y: Float, sx: Int, sy: Int): IntArray = intArrayOf(
+        Math.round(x / (cellW + gap)).coerceIn(0, COLS - sx.coerceAtMost(COLS)),
+        Math.round((y - topY) / (rowH + gap)).coerceIn(0, (maxOf(placedRows, roomRows) - sy).coerceAtLeast(0)))
+
+    /** Where an entry is, or is heading, in this view's own pixels. */
+    fun spotOf(key: String): RectF? = slots.firstOrNull { it.e.key == key }?.to
+
+    /** How far apart columns and rows are, and how many rows there are to work with. */
+    val pitchX get() = cellW + gap
+    val pitchY get() = rowH + gap
+    val rows get() = maxOf(placedRows, roomRows)
+
+    /** True when something of this size fits without squeezing what is here. */
+    fun hasRoom(sx: Int, sy: Int): Boolean {
+        if (!arranged || width == 0) return true
+        val used = Array(rows) { BooleanArray(COLS) }
+        for ((e, p) in placed) for (y in 0 until e.sy) for (x in 0 until e.sx) used.getOrNull(p[1].toInt() + y)?.let { r -> if (p[0].toInt() + x < COLS) r[p[0].toInt() + x] = true }
+        for (r in 0..rows - sy) for (c in 0..COLS - sx.coerceAtMost(COLS))
+            if ((0 until sy).all { y -> (0 until sx.coerceAtMost(COLS)).all { x -> !used[r + y][c + x] } }) return true
+        return false
+    }
+
+    /** Size in pixels of something this many cells big. */
+    fun sizeOf(sx: Int, sy: Int) = floatArrayOf(sx * cellW + (sx - 1) * gap, sy * rowH + (sy - 1) * gap)
+
     private fun apply(list: List<BentoEntry>, animate: Boolean) {
         pending = null
+        wasArranged = arranged
         syncChildren(list)
-        val (pos, rows) = pack(list)
-        val w = width.toFloat(); val h = height.toFloat()
-        val cellW = (w - gap * (COLS - 1)) / COLS
-        val rowH = min(cellW * 1.12f, (h - gap * (rows - 1)) / rows)
+        val (pos, rows) = if (arranged) arrange(list) else pack(list)
+        placed = pos; placedRows = rows
+        val h = height.toFloat()
+        rowH = min(cellW * tallest, (h - gap * (rows - 1)) / rows)
         val total = rows * rowH + (rows - 1) * gap
         val top = (h - total) / 2f
+        topY = top
         val old = slots.associateBy { it.e.key }
         val next = ArrayList<Slot>()
         for (e in list) {
@@ -342,7 +434,7 @@ class BentoView(ctx: Context) : ViewGroup(ctx) {
             return
         }
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 520
+            duration = if (quick) 260 else 520
             interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
             addUpdateListener {
                 val t = it.animatedValue as Float

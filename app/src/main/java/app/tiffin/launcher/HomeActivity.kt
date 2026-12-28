@@ -118,18 +118,27 @@ class ShrinkFrame(ctx: Context) : FrameLayout(ctx) {
     }
 }
 
-class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
+open class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     companion object {
         const val REQ_BIND = 11
         const val REQ_CONFIG = 12
         const val REQ_PERM = 13
         const val REQ_WALL = 14
         const val REQ_CONTACTS = 15
+        const val REQ_SPEAK = 16
         const val GSA = "com.google.android.googlequicksearchbox"
         const val LENS = "com.google.ar.lens"
         const val CHROME = "com.android.chrome"
         const val TAG = "Tiffin"
         private const val AIR_RETRY = 3 * 60_000L
+        private const val TO_HOME = "toHome"
+        /** The copy of the home screen that receives widget updates and dots. There are two with [DeskActivity]. */
+        private var active: HomeActivity? = null
+        /** What the two copies share, so that nothing moves when one takes over from the other. */
+        private var deskBottom = 0
+        private var deskPage = 0
+        /** Long enough for the phone's own swipe home to end. Its dock stays hidden when an app opens before that. */
+        private const val SETTLE = 450L
     }
 
     lateinit var store: Store
@@ -137,7 +146,24 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     private lateinit var look: Look
     private lateinit var root: HomeRoot
     private lateinit var content: LinearLayout
-    private lateinit var bento: BentoView
+    private lateinit var pager: HomePager
+    private lateinit var first: LinearLayout
+    private lateinit var dots: PageDots
+    private val bentos = ArrayList<BentoView>()
+    /** The grid of the page the user is on. */
+    private val bento get() = bentos[shownPages().first()]
+    /** Unfolded, with two pages next to each other: the board and the first page, then the other pages. */
+    private var wide = false
+    /** Half open on a table: the clock is on the upper half. */
+    private var stand = false
+    private var shownFold = ""
+    private lateinit var head: LinearLayout
+    private lateinit var left: LinearLayout
+    private lateinit var board: Board
+    private lateinit var bottomRow: LinearLayout
+    private lateinit var fold: FoldWatch
+    private var opening: android.animation.ValueAnimator? = null
+    private var pagesView: PagesView? = null
     private lateinit var dock: LinearLayout
     private lateinit var drawer: ShelfDrawer
     private lateinit var overlay: FrameLayout
@@ -153,11 +179,10 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     private lateinit var dayBar: DayBar
     private lateinit var dayPct: TextView
     private lateinit var ratesLine: TextView
-    private lateinit var searchPill: ShrinkRow
-    private lateinit var searchIcon: ImageView
-    private lateinit var searchHint: TextView
-    private lateinit var micIcon: ImageView
-    private lateinit var lensIcon: ImageView
+    private lateinit var searchPill: SearchPill
+    private var shownSearch = ""
+    private lateinit var curtain: FeedCurtain
+    private lateinit var ai: AiPanel
     private lateinit var centre: CentreTile
     private lateinit var awm: AppWidgetManager
     private lateinit var host: LauncherWidgetHost
@@ -231,8 +256,9 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         Rank.trimPins(store)
         Rank.fillCounts(this, store)
         shownThemed = store.themed
-        shownCurrencies = store.currencies
+        shownCurrencies = store.currencies + store.baseCurrency
         shownSensitive = store.aqiSensitive
+        reshape(resources.configuration, false)
         populate(false)
         applyLook()
         updateTime()
@@ -241,9 +267,14 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         if (Flavor.ASK_ON_START) askLocationOnce()
         hadUsageAccess = Rank.hasUsageAccess(this)
         AppRepo.launcherApps(this).registerCallback(packages, ui)
+        registerReceiver(profiles, android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_MANAGED_PROFILE_AVAILABLE); addAction(Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE)
+            addAction(Intent.ACTION_MANAGED_PROFILE_ADDED); addAction(Intent.ACTION_MANAGED_PROFILE_REMOVED); addAction(Intent.ACTION_MANAGED_PROFILE_UNLOCKED)
+        }, RECEIVER_EXPORTED)
+        takeOver()
         if (late) worker.execute {
             AppRepo.load(applicationContext)
-            ui.post { if (!isDestroyed) { if (dropUninstalled()) populate(false); drawer.refresh() } }
+            ui.post { if (!isDestroyed) { if (dropUninstalled()) populate(false); drawer.refresh(); refreshBoard(); if (ai.isOpen) ai.showApps() } }
         } else drawer.refresh()
     }
 
@@ -267,6 +298,16 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         override fun onPackageChanged(p: String, u: UserHandle) = packageTouched(p, u)
         override fun onPackagesAvailable(p: Array<out String>?, u: UserHandle?, r: Boolean) { if (u != null) p?.forEach { packageTouched(it, u) } }
         override fun onPackagesUnavailable(p: Array<out String>?, u: UserHandle?, r: Boolean) { if (u != null) p?.forEach { packageTouched(it, u) } }
+    }
+
+    /** Work was paused, woken, set up or removed. */
+    private val profiles = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            worker.execute {
+                AppRepo.load(applicationContext)
+                ui.post { if (!isDestroyed) { populate(false); drawer.workChanged() } }
+            }
+        }
     }
 
     private val flushPackages = Runnable {
@@ -304,28 +345,80 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     override fun onStart() {
         super.onStart()
+        takeOver()
         try { host.startListening() } catch (_: Exception) {}
+        fold.start()
+    }
+
+    private fun takeOver() {
+        active = this
+        Badges.onChange = { ui.post { if (!isDestroyed) showBadges() } }
+    }
+
+    private val desk get() = this is DeskActivity
+    private fun wantsDesk() = store.foldDock && Fold.hidesDock(this) && Fold.roomy(resources.configuration)
+    private fun yields() = !desk && wantsDesk()
+    /** Home was pressed, as opposed to coming back some other way. */
+    private var asked = false
+    private var stoppedAt = 0L
+
+    private val handLater = Runnable { if (resumed && gesturesEnabled()) handOver() }
+
+    /** Hands over between the real home screen and [DeskActivity]. True when the other one takes it from here. */
+    private fun handOver(): Boolean {
+        if (if (desk) wantsDesk() else !yields()) return false
+        val i = if (desk) Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setClass(this, HomeActivity::class.java)
+            else Intent(this, DeskActivity::class.java).putExtra(TO_HOME, asked)
+        asked = false
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+        // Back to 0 once the other copy is in front. After two misses in a row the phone's own screen is left alone.
+        if (!desk) { if (store.dockMisses < 2) { store.dockMisses++; i.setClass(this, WakeActivity::class.java) } else store.dockMisses = 3 }
+        startActivity(i, Fold.still(this))
+        return true
     }
 
     override fun onDestroy() {
         super.onDestroy()
         try { AppRepo.launcherApps(this).unregisterCallback(packages) } catch (_: Exception) {}
+        try { unregisterReceiver(profiles) } catch (_: Exception) {}
+        if (active === this) { active = null; Badges.onChange = null }
         ui.removeCallbacksAndMessages(null)
         worker.shutdown()
     }
 
     override fun onStop() {
         super.onStop()
-        try { host.stopListening() } catch (_: Exception) {}
+        if (active === this) try { host.stopListening() } catch (_: Exception) {}
+        fold.stop()
+        board.listen(false)
+        root.cancelDrag()
         // coming back from Drawer settings lands in the drawer again; from an app, on the home screen
         if (drawer.isOpen && !keepDrawer) drawer.close(false)
         dismissMenu()
+        Sync.flush()
+        wasStopped = true
+        stoppedAt = android.os.SystemClock.uptimeMillis()
     }
+
+    /** Tells pressing Home on the home screen from coming back out of an app. */
+    private var wasStopped = false
 
     override fun onResume() {
         super.onResume()
+        if (desk && handOver()) return
+        if (desk && store.dockMisses < 3) store.dockMisses = 0
+        if (yields()) {
+            pager.goTo(deskPage, false)
+            root.requestApplyInsets()
+            ui.removeCallbacks(handLater)
+            ui.postDelayed(handLater, SETTLE)
+        }
+        wasStopped = false
         resumed = true
         keepDrawer = false
+        assistantName = null
+        // Back from Discover: the page it opened on slides away again.
+        if (curtain.isOpen) root.post { curtain.settle(false, 0f) }
         App.onReset = { ui.post { if (resumed) rebuildForChange() } }
         computeWallpaperColors()
         if (look.light != lightWallpaper) applyLook()
@@ -346,10 +439,12 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         updateTime()
         ui.removeCallbacks(tick)
         ui.postDelayed(tick, untilTick())
+        worker.execute { Badges.catchUp(applicationContext) }
         refreshRates(false)
         refreshWeather(false)
         drawer.syncSettings()
         drawer.refresh()
+        refreshBoard()
         if (Flavor.ASK_ON_START) ui.post { askUsageOnce() }
         Flavor.resumed(this)
     }
@@ -364,10 +459,12 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             refreshIcons(null)
             drawer.iconChanged()
         }
-        if (store.currencies != shownCurrencies) {
-            shownCurrencies = store.currencies
+        if (store.currencies + store.baseCurrency != shownCurrencies) {
+            shownCurrencies = store.currencies + store.baseCurrency
             renderRates()
         }
+        if (store.foldLook() != shownFold) { reshape(resources.configuration, false); board.showAll() }
+        if (store.searchLook() != shownSearch) { searchPill.style(store, look); placeSearch() }
         if (store.aqiSensitive != shownSensitive) {
             shownSensitive = store.aqiSensitive
             showCachedWeather()
@@ -379,19 +476,31 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         resumed = false
         App.onReset = null
         ui.removeCallbacks(tick)
+        ui.removeCallbacks(handLater)
+        if (desk) deskPage = pager.page
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
+        val home = intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)
+        if (home && yields()) asked = true
+        if (home || intent.getBooleanExtra(TO_HOME, false)) {
+            // The real home screen was in front for a moment, which doesn't count as having been in an app.
+            val away = wasStopped && !(desk && android.os.SystemClock.uptimeMillis() - stoppedAt < 1500)
+            val plain = !away && menuCard == null && frame == null && !drawer.isOpen && !ai.isOpen && pagesView == null
             dismissMenu()
+            closePages()
             if (drawer.isOpen) drawer.close(true)
+            if (ai.isOpen) { ai.hideKeyboard(); ai.settle(false, 0f) }
+            if (plain && pager.page != 0) pager.goTo(0, true)
         }
     }
 
     /** Dark mode and similar changes restyle what is on screen; the activity is never rebuilt for them. */
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        reshape(newConfig, true)
+        if (resumed) { if (desk) handOver() else { ui.removeCallbacks(handLater); ui.postDelayed(handLater, SETTLE) } }
         if (isNight == wasNight) return
         wasNight = isNight
         pal = Pal(this)
@@ -404,8 +513,17 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         applyBars()
     }
 
+    /** Some phones still send Back the old way, and that would close the home screen and start it again. */
+    @Deprecated("Deprecated in Java")
+    @android.annotation.SuppressLint("GestureBackNavigation", "MissingSuperCall")
+    override fun onBackPressed() = handleBack()
+
     private fun handleBack() {
-        if (menuCard != null) dismissMenu() else drawer.back()
+        if (menuCard != null || frame != null) dismissMenu()
+        else if (pagesView != null) closePages()
+        else if (ai.isOpen) { ai.hideKeyboard(); ai.settle(false, 0f) }
+        else if (drawer.isOpen || pager.page == 0) drawer.back()
+        else pager.goTo(0, true)
     }
 
     private fun rebuildForChange() { if (store.version != builtVersion) populate(true) }
@@ -425,7 +543,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     private fun applyBars() {
         // the drawer is dark glass in every theme, so its status bar icons are always light
-        val light = lightWallpaper && !drawer.isOpen
+        val light = if (curtain.isOpen) !isNight else lightWallpaper && !drawer.isOpen && !ai.isOpen && pagesView == null
         val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         window.insetsController?.setSystemBarsAppearance(if (light) mask else 0, mask)
     }
@@ -452,11 +570,9 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             t.softShadow(look)
         }
         dayBar.look = look; dayBar.invalidate()
-        searchPill.background = GlassDrawable(look, dp(24f))
-        searchIcon.setColorFilter(look.sub)
-        micIcon.setColorFilter(look.text)
-        lensIcon.setColorFilter(look.text)
-        searchHint.setTextColor(look.sub)
+        searchPill.style(store, look)
+        dots.look = look
+        board.applyLook(look)
         dock.background = GlassDrawable(look, dp(32f))
         centre.applyLook(look)
         for (t in tiles.values) t.applyLook(look)
@@ -474,7 +590,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(content, FrameLayout.LayoutParams(-1, -1))
 
-        val head = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dpi(24), dpi(10), dpi(24), 0) }
+        head = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dpi(24), dpi(10), dpi(24), 0) }
 
         greeting = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); typeface = Fonts.sans; includeFontPadding = false
@@ -520,37 +636,32 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         tappable(dayRow) { openCalendarToday() }
         head.addView(dayRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(12) })
         head.addView(ratesLine, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dpi(12) })
-        content.addView(head, LinearLayout.LayoutParams(-1, -2))
 
-        // --- bento grid
-        bento = BentoView(this)
-        content.addView(bento, LinearLayout.LayoutParams(-1, 0, 1f).apply { setMargins(dpi(14), dpi(14), dpi(14), dpi(8)) })
+        // --- pages: the first one has the header, and each has a bento grid
+        first = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        first.addView(head, LinearLayout.LayoutParams(-1, -2))
+        bentos.add(BentoView(this))
+        first.addView(bentos[0], LinearLayout.LayoutParams(-1, 0, 1f).apply { setMargins(dpi(14), dpi(14), dpi(14), dpi(8)) })
+        pager = HomePager(this)
+        pager.addView(first, FrameLayout.LayoutParams(-1, -1))
+        content.addView(pager, LinearLayout.LayoutParams(-1, 0, 1f))
+        left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        board = Board(this)
+        bottomRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        fold = FoldWatch(this, { reshape(resources.configuration, false) }) { a -> if (wide && opening == null) pager.open = ((a - 45f) / 55f).coerceIn(0f, 1f) }
+        dots = PageDots(this)
+        pager.onMove = { dots.pos = it }
+        content.addView(dots, LinearLayout.LayoutParams(-1, dpi(14)))
 
         // --- search pill
-        searchPill = ShrinkRow(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            isClickable = true
-            setOnClickListener { openGoogleSearch() }
-        }
-        searchIcon = ImageView(this).apply { setImageResource(R.drawable.ic_search) }
-        searchHint = TextView(this).apply {
-            text = "Search"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f); typeface = Fonts.sans; includeFontPadding = false
-        }
-        micIcon = ImageView(this).apply {
-            setImageResource(R.drawable.ic_mic); setPadding(dpi(9), dpi(9), dpi(9), dpi(9))
-            setOnClickListener { openVoiceSearch() }
-        }
-        lensIcon = ImageView(this).apply {
-            setImageResource(R.drawable.ic_lens); setPadding(dpi(9), dpi(9), dpi(9), dpi(9))
-            contentDescription = "Google Lens"
-            setOnClickListener { openLens() }
+        searchPill = SearchPill(this).apply {
+            setOnClickListener { when (store.searchTap) { 1 -> drawer.openSearch(); 2 -> openAi(); else -> openGoogleSearch() } }
+            ask.setOnClickListener { openAi() }
+            lens.setOnClickListener { openLens() }
+            mic.setOnClickListener { openVoiceSearch() }
+            for (v in listOf(this, ask, lens, mic)) v.setOnLongClickListener { searchMenu(); true }
         }
         refreshLens()
-        searchPill.addView(searchIcon, LinearLayout.LayoutParams(dpi(20), dpi(20)).apply { leftMargin = dpi(18); rightMargin = dpi(10) })
-        searchPill.addView(searchHint, LinearLayout.LayoutParams(0, -2, 1f))
-        searchPill.addView(lensIcon, LinearLayout.LayoutParams(dpi(42), dpi(42)))
-        searchPill.addView(micIcon, LinearLayout.LayoutParams(dpi(42), dpi(42)).apply { rightMargin = dpi(6) })
-        content.addView(searchPill, LinearLayout.LayoutParams(-1, dpi(46)).apply { setMargins(dpi(56), dpi(4), dpi(56), 0) })
 
         // --- floating dock
         dock = LinearLayout(this).apply {
@@ -558,25 +669,275 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             setPadding(dpi(8), 0, dpi(8), 0)
         }
         for (i in 0 until Store.DOCK) dock.addView(ShrinkFrame(this), LinearLayout.LayoutParams(0, -1, 1f))
-        content.addView(dock, LinearLayout.LayoutParams(-1, dpi(64)).apply { setMargins(dpi(26), dpi(10), dpi(26), dpi(10)) })
+        content.addView(dock, dockSpot())
 
         centre = CentreTile(this, look)
 
         // --- drawer & overlay
         drawer = ShelfDrawer(this, store, this)
         root.addView(drawer, FrameLayout.LayoutParams(-1, -1))
+        curtain = FeedCurtain(this)
+        curtain.onProgress = { p -> besideHome(p, 1) }
+        curtain.onRest = { open -> applyBars(); if (open && !feed.openDiscoverApp()) { toast("Google app not found"); curtain.settle(false, 0f) } }
+        root.addView(curtain, FrameLayout.LayoutParams(-1, -1))
+        ai = AiPanel(this)
+        ai.onProgress = { p -> besideHome(p, -1) }
+        ai.onRest = { applyBars() }
+        root.addView(ai, FrameLayout.LayoutParams(-1, -1))
         overlay = FrameLayout(this)
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
 
         root.setOnApplyWindowInsetsListener { _, ins ->
-            val bars = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            var bars = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            if (desk) deskBottom = bars.bottom
+            else if (yields() && deskBottom > bars.bottom) bars = android.graphics.Insets.of(bars.left, bars.top, bars.right, deskBottom)
             val ime = ins.getInsets(WindowInsets.Type.ime())
             sysTop = bars.top; sysBottom = bars.bottom
             content.setPadding(0, bars.top, 0, bars.bottom)
             drawer.setInsets(bars.top, bars.bottom, ime.bottom)
+            ai.setInsets(bars.top, bars.bottom, ime.bottom)
             ins
         }
         drawer.setPalette(pal)
+        placeSearch()
+    }
+
+    private fun dockSpot() = LinearLayout.LayoutParams(-1, dpi(64)).apply { setMargins(dpi(26), dpi(10), dpi(26), dpi(10)) }
+
+    /** Fits the home screen to how the phone is held: folded, unfolded, or standing half open. */
+    private fun reshape(c: Configuration, animate: Boolean) {
+        val w = store.foldTwo && Fold.roomy(c)
+        val s = w && store.foldStand && fold.standing && fold.crease != null
+        // Folded, the home screen stays upright. Unfolded, it may turn with the phone.
+        val turn = if (Fold.roomy(c) && store.foldTurn) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        if (requestedOrientation != turn) requestedOrientation = turn
+        shownFold = store.foldLook()
+        if (w == wide && s == stand) return
+        root.cancelDrag(); dismissMenu(); closePages()
+        val was = shownPages().first()
+        val turned = w != wide
+        wide = w; stand = s
+        for (v in listOf(head, dock, bottomRow, left, board)) (v.parent as? ViewGroup)?.removeView(v)
+        if (w) {
+            left.addView(board, LinearLayout.LayoutParams(-1, 0, 1f).apply { setMargins(dpi(14), dpi(if (s) 8 else 12), dpi(6), 0) })
+            pager.addView(left, 0, FrameLayout.LayoutParams(-1, -1))
+            if (s) content.addView(head, 0, LinearLayout.LayoutParams(-1, maxOf(dpi(200), fold.crease!!.top - sysTop)))
+            else left.addView(head, 0, LinearLayout.LayoutParams(-1, -2))
+            bottomRow.addView(dock)
+            content.addView(bottomRow, LinearLayout.LayoutParams(-1, -2))
+        } else {
+            first.addView(head, 0, LinearLayout.LayoutParams(-1, -2))
+            content.addView(dock, dockSpot())
+        }
+        // On a table the clock is read from further away, so it is bigger and in the middle.
+        clock.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (s) 124f else if (w) 98f else 112f)
+        for (v in listOf(clock, weatherLine, ratesLine)) v.gravity = if (s) Gravity.CENTER_HORIZONTAL else Gravity.START
+        for (v in listOf(greeting, dateText)) (v.layoutParams as LinearLayout.LayoutParams).gravity = if (s) Gravity.CENTER_HORIZONTAL else Gravity.NO_GRAVITY
+        greeting.visibility = if (s) View.GONE else View.VISIBLE
+        head.gravity = if (s) Gravity.CENTER_VERTICAL else Gravity.TOP
+        pager.across = if (w) 2 else 1
+        bentos.forEach { it.tallest = if (w) 1.4f else 1.12f }
+        placeSearch()
+        dots.count = pager.stops
+        pager.goTo(stopOf(was), false)
+        if (turned) { drawer.setSplit(w); ai.setSplit(w) }
+        if (w) refreshBoard() else board.listen(false)
+        opening?.cancel(); opening = null
+        pager.open = 1f
+        if (w && turned && animate) {
+            // The pages open out from the crease.
+            pager.open = 0.25f
+            opening = android.animation.ValueAnimator.ofFloat(0.25f, 1f).apply {
+                duration = 480
+                interpolator = android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)
+                addUpdateListener { pager.open = it.animatedValue as Float }
+                addListener(object : android.animation.AnimatorListenerAdapter() { override fun onAnimationEnd(a: android.animation.Animator) { if (opening === a) opening = null } })
+                start()
+            }
+        }
+    }
+
+    // The board comes before the first page.
+    private val lead get() = if (wide) 1 else 0
+    private fun stopOf(page: Int) = pager.stopOf(page + lead)
+    /** The pages with tiles on screen, from left to right. */
+    private fun shownPages(): List<Int> {
+        val k = pager.firstAt(pager.page) - lead
+        return (k until k + pager.across).filter { it in bentos.indices }.ifEmpty { listOf(0) }
+    }
+    private fun showPage(page: Int) { if (page !in shownPages()) pager.goTo(stopOf(page), true) }
+
+    /** Reads the apps used last and starts listening for music, if there is a board to show them on. */
+    private fun refreshBoard() {
+        if (!wide) return
+        board.showHours(Weather.from(store.weatherJson))
+        board.showPairs()
+        board.listen(true)
+        val on = store.items.filter { it.container == "dock" }.mapNotNullTo(HashSet<String>()) { it.pkg }
+        worker.execute {
+            val homes = packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0).map { it.activityInfo.packageName }
+            val me = AppRepo.serialOfMe(this)
+            val list = Rank.recent(applicationContext, on + homes + packageName, 12).mapNotNull { p -> AppRepo.visible(store).firstOrNull { it.pkg == p && it.serial == me } }.take(5)
+            ui.post { if (!isDestroyed) board.showRecent(list) }
+        }
+    }
+
+    fun openForecast() = openWeather()
+
+    fun boardMenu(e: AppEntry, at: Rect) {
+        hold(null, e, null)
+        showMenu(at, listOfNotNull(besideEntry(e), MenuEntry("Add to home") { addToHome(e) }, MenuEntry("App info") { AppRepo.appInfo(this, e) }), e.label)
+    }
+
+    // ---- two apps side by side
+
+    fun pairIcon(a: AppEntry, b: AppEntry): Drawable = Pairs.icon(this, IconCache.forApp(this, a, pal, store.themed), IconCache.forApp(this, b, pal, store.themed))
+
+    private fun besideEntry(e: AppEntry): MenuEntry? = if (!Pairs.fits(e)) null else MenuEntry("Open beside…") {
+        pickApp("Open beside ${e.label}", { it.key != e.key && Pairs.fits(it) }) { o -> Pairs.open(this, e, o) }
+    }
+
+    fun newPair() = pickApp("First app", { Pairs.fits(it) }) { a -> pickApp("Next to ${a.label}", { it.key != a.key && Pairs.fits(it) }) { b ->
+        store.pairs = listOf(a.key to b.key) + store.pairs.filter { it != a.key to b.key }
+        board.showPairs()
+    } }
+
+    fun pairMenu(a: AppEntry, b: AppEntry, at: Rect) {
+        val now = a.key to b.key
+        showMenu(at, listOf(
+            MenuEntry("Add to home") {
+                val it = Item(store.nextId(), "pair", "home", -1, -1).apply { pkg = a.pkg; cls = a.cls; user = a.serial; sid = b.key; tier = 1; base = 1; page = pageFor(2, 1) }
+                store.items.add(it); commitRebuild(); showPage(it.page)
+            },
+            MenuEntry("Swap sides") { store.pairs = store.pairs.map { if (it == now) it.second to it.first else it }.distinct(); board.showPairs() },
+            MenuEntry("Remove") { store.pairs = store.pairs.filter { it != now }; board.showPairs() }), "${a.label} + ${b.label}")
+    }
+
+    /** Puts the search bar where the user wants it: with the dock or at the very top it stays put, under the clock it moves along with the first page. */
+    private fun placeSearch(at: Int = store.searchPos) {
+        (searchPill.parent as? ViewGroup)?.removeView(searchPill)
+        searchPill.visibility = if (at == 4) View.GONE else View.VISIBLE
+        if (wide) { placeWide(at); return }
+        val side = searchPill.side(store)
+        val (home, i) = when (at) { 0 -> content to 0; 1 -> first to 1; 3 -> content to content.childCount; else -> content to content.indexOfChild(dock) }
+        home.addView(searchPill, i, LinearLayout.LayoutParams(-1, searchPill.tall(store)).apply {
+            when (at) { 0 -> setMargins(side, dpi(10), side, 0); 1 -> setMargins(side, dpi(14), side, 0); 3 -> setMargins(side, 0, side, dpi(10)); else -> setMargins(side, dpi(4), side, 0) }
+        })
+        shownSearch = store.searchLook()
+    }
+
+    /** Unfolded, the search bar has the left half of the bottom row and the dock the right one, unless it is somewhere else. */
+    private fun placeWide(at: Int) {
+        val tall = searchPill.tall(store)
+        val beside = at == 2 || at == 3
+        when {
+            at == 0 -> content.addView(searchPill, if (stand) 1 else 0, LinearLayout.LayoutParams(-1, tall).apply { setMargins(dpi(24), dpi(10), dpi(24), 0) })
+            at == 1 -> left.addView(searchPill, left.indexOfChild(board), LinearLayout.LayoutParams(-1, tall).apply { setMargins(dpi(14), dpi(14), dpi(6), 0) })
+            beside -> bottomRow.addView(searchPill, 0, LinearLayout.LayoutParams(0, tall, 1f).apply { setMargins(dpi(14), dpi(8), dpi(10), dpi(10)) })
+        }
+        dock.layoutParams = if (beside) LinearLayout.LayoutParams(0, dpi(64), 1f).apply { setMargins(dpi(10), dpi(8), dpi(14), dpi(10)) }
+            else LinearLayout.LayoutParams(dpi(420), dpi(64)).apply { setMargins(0, dpi(8), 0, dpi(10)) }
+        bottomRow.gravity = if (beside) Gravity.CENTER_VERTICAL else Gravity.CENTER
+        shownSearch = store.searchLook()
+    }
+
+    private fun searchMenu() {
+        searchPill.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        hold(null, null, searchPill, search = true)
+        showMenu(AppRepo.rectOf(searchPill), listOf(
+            MenuEntry("Customise search bar") { startActivity(Intent(this, SearchBarActivity::class.java)) },
+            MenuEntry("Hide") { store.searchPos = 4; placeSearch(); toast("Search bar hidden. Bring it back in Launcher settings") }
+        ), "Search bar")
+    }
+
+    // ------------------------------------------------------------------ pages
+
+    /** Brings the pages in line with how many the store says there are. */
+    private fun syncPages() {
+        while (bentos.size < store.pages) {
+            val b = BentoView(this).also { it.tallest = bentos[0].tallest }
+            val page = FrameLayout(this)
+            page.addView(b, FrameLayout.LayoutParams(-1, -1).apply { setMargins(dpi(14), dpi(18), dpi(14), dpi(8)) })
+            bentos.add(b)
+            pager.addView(page, FrameLayout.LayoutParams(-1, -1))
+        }
+        while (bentos.size > store.pages) { pager.removeViewAt(bentos.size - 1 + lead); bentos.removeAt(bentos.size - 1) }
+        dots.count = pager.stops
+        if (pager.page >= pager.stops) pager.goTo(pager.stops - 1, false)
+    }
+
+    /** A page with room for something of this size: this one if it can, else the nearest, else a new one. */
+    private fun pageFor(sx: Int, sy: Int): Int {
+        val here = shownPages().first()
+        (shownPages() + bentos.indices.filter { it > here } + bentos.indices.filter { it < here }).firstOrNull { bentos[it].hasRoom(sx, sy) }?.let { return it }
+        store.pages = bentos.size + 1
+        return bentos.size
+    }
+
+    override fun onPinch() = openPages()
+
+    fun openPages() {
+        if (pagesView != null || !gesturesEnabled()) return
+        root.performHapticFeedback(HapticFeedbackConstants.GESTURE_START)
+        val shots = bentos.indices.mapTo(ArrayList()) { pictureOf(pager.getChildAt(it + lead), 0.5f) }
+        if (shots.firstOrNull() == null) return
+        val v = PagesView(this, shots, shownPages().first(), object : PagesView.Host {
+            override fun openPage(i: Int) { pager.goTo(stopOf(i), false); leavePages() }
+            override fun addPage() {
+                store.pages = bentos.size + 1
+                syncPages()
+                pagesView?.added(android.graphics.Bitmap.createBitmap(4, 4, android.graphics.Bitmap.Config.ARGB_8888))
+            }
+            override fun movePage(from: Int, to: Int) {
+                val order = bentos.indices.toMutableList().apply { add(to, removeAt(from)) }
+                for (i in store.homeItems()) i.page = order.indexOf(i.page)
+                store.qaCell = store.qaCell.also { it[2] = order.indexOf(it[2]).coerceAtLeast(0) }
+                centreCell = store.qaCell
+                pager.goTo(stopOf(order.indexOf(shownPages().first())), false)
+                store.save(); populate(false)
+            }
+            override fun removePage(i: Int, done: () -> Unit) {
+                val on = store.homeItems().filter { it.page == i }
+                val quick = store.arranged && centre.shown && store.qaCell[2] == i
+                fun go() {
+                    if (quick) { store.qaCell = intArrayOf(-1, -1, 0); centreCell = store.qaCell }
+                    val n = bentos.size - 1
+                    for (x in on) dropItem(x)
+                    for (x in store.homeItems()) if (x.page > i) x.page--
+                    if (store.qaCell[2] > i) { store.qaCell = store.qaCell.also { it[2]-- }; centreCell = store.qaCell }
+                    store.pages = n
+                    shownPages().first().let { if (it >= i) pager.goTo(stopOf(it - 1), false) }
+                    commitRebuild()
+                    done()
+                }
+                if (on.isEmpty()) { go(); return }
+                MaterialAlertDialogBuilder(this@HomeActivity).setTitle("Remove page ${i + 1}?")
+                    .setMessage((if (on.size == 1) "The one thing on it leaves" else "The ${on.size} things on it leave") + " the home screen. No app is uninstalled.")
+                    .setPositiveButton("Remove") { _, _ -> go() }.setNegativeButton("Cancel", null).show()
+            }
+            override fun tools() = listOf<Triple<String, String, () -> Unit>>(
+                Triple("grid", "Widgets") { leavePages(); pickWidget() },
+                Triple("image", "Wallpaper") { leavePages(); openWallpaper() },
+                Triple("search", "Search bar") { leavePages(); startActivity(Intent(this@HomeActivity, SearchBarActivity::class.java)) },
+                Triple("tune", "Settings") { leavePages(); openSettings(SettingsActivity.MAIN) })
+            override fun leavePages() = closePages()
+        })
+        v.setInsets(sysTop, sysBottom)
+        pagesView = v
+        overlay.addView(v, FrameLayout.LayoutParams(-1, -1))
+        v.alpha = 0f; v.scaleX = 1.12f; v.scaleY = 1.12f
+        v.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).setInterpolator(android.view.animation.PathInterpolator(0.2f, 0f, 0f, 1f)).start()
+        content.animate().alpha(0f).scaleX(0.82f).scaleY(0.82f).setDuration(200).start()
+        applyBars()
+    }
+
+    private fun closePages() {
+        val v = pagesView ?: return
+        pagesView = null
+        v.animate().alpha(0f).scaleX(1.12f).scaleY(1.12f).setDuration(160).withEndAction { overlay.removeView(v) }.start()
+        content.animate().cancel()
+        content.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200).start()
+        applyBars()
     }
 
     // ------------------------------------------------------------------ header text
@@ -639,12 +1000,13 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     private fun populate(animate: Boolean) {
         rebuildBento(animate)
         populateDock()
+        if (dragItem == null && !dragCentre) { keepCells(); first(null) }
         builtVersion = store.version
     }
 
     /** Drops home and dock items whose app has really been uninstalled, not just switched off or being updated. */
     private fun dropUninstalled(): Boolean {
-        val gone = store.items.filter { it.type == "app" && AppRepo.find(it.pkg, it.cls, it.user) == null && !installed(it.pkg) }
+        val gone = store.items.filter { it.type == "app" && AppRepo.find(it.pkg, it.cls, it.user) == null && !installed(it) }
         if (gone.isEmpty()) return false
         store.items.removeAll(gone.toSet())
         store.save()
@@ -652,23 +1014,31 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         return true
     }
 
-    private fun installed(pkg: String?): Boolean = try {
-        packageManager.getApplicationInfo(pkg ?: "", 0); true
+    private fun installed(i: Item): Boolean = try {
+        AppRepo.launcherApps(this).getApplicationInfo(i.pkg ?: "", 0, AppRepo.userByKey(this, i.user)) != null
     } catch (_: PackageManager.NameNotFoundException) {
         false
+    } catch (_: Exception) {
+        true   // a profile that can't be asked right now says nothing about the app
     }
 
     private fun rebuildBento(animate: Boolean) {
+        if (store.arranged && !bentos[0].arranged) adoptCells()
+        syncPages()
+        bentos.forEachIndexed { i, b -> b.arranged = store.own(i) }
         val items = store.homeItems()
         val dayHash = Rank.dayKey(System.currentTimeMillis()).hashCode() and 0x7fff
         val kinds = intArrayOf(TileView.COOKIE, TileView.CLOVER, TileView.SOFT)
         var bigIndex = 0
-        val entries = ArrayList<BentoEntry>()
+        val pages = List(bentos.size) { ArrayList<BentoEntry>() }
         val live = HashSet<Long>()
         for (item in items) {
+            val entries = pages[item.page.coerceIn(0, pages.size - 1)]
+            val own = store.own(item.page)
             if (item.type == "widget") {
                 val v = widgetView(item) ?: continue
-                entries.add(BentoEntry("w${item.id}", v, item.spanX.coerceIn(1, 6), item.spanY.coerceIn(1, 6), widget = true))
+                entries.add(BentoEntry("w${item.id}", v, item.spanX.coerceIn(1, 6), item.spanY.coerceIn(1, 6), widget = true, col = item.col, row = item.row))
+                v.visibility = if (item === dragItem) View.INVISIBLE else View.VISIBLE
                 continue
             }
             if (item.type == "app" && AppRepo.find(item.pkg, item.cls, item.user) == null) continue
@@ -685,25 +1055,29 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             if (fresh) tile.icon = iconFor(item)
             tile.label = labelFor(item)
             tile.pinned = item.pinned
-            tile.usage = if (mode == TileView.BIG && item.type == "app") Rank.usageText(this, store, item.pkg) else ""
+            tile.usage = if (mode == TileView.BIG && item.type == "app") Rank.usageText(this, store, item) else ""
+            tile.badge = Badges.has(item.pkg, item.user) && item.type == "app"
+            tile.visibility = if (item === dragItem) View.INVISIBLE else View.VISIBLE
             tile.setTier(mode, kind, animate)
             val (sx, sy) = when (mode) { TileView.BIG -> 2 to 2; TileView.MEDIUM -> 2 to 1; else -> 1 to 1 }
-            entries.add(BentoEntry("a${item.id}", tile, sx, sy))
+            entries.add(BentoEntry("a${item.id}", tile, sx, sy, col = if (own) item.col else -1, row = if (own) item.row else -1))
         }
         tiles.keys.retainAll(live)
         centre.refresh()
         if (centre.shown) {
             centre.view.setTier(TileView.CENTRE, TileView.RECT, false)
-            entries.add(BentoEntry("centre", centre.view, 2, 1, reserved = true))
+            centre.view.visibility = if (dragCentre) View.INVISIBLE else View.VISIBLE
+            val own = store.arranged
+            pages[if (own) centreCell[2].coerceIn(0, pages.size - 1) else 0].add(BentoEntry("centre", centre.view, 2, 1, reserved = !own, col = if (own) centreCell[0] else -1, row = if (own) centreCell[1] else -1))
         }
-        bento.setEntries(entries, animate)
+        pages.forEachIndexed { i, e -> bentos[i].setEntries(e, animate) }
         bentoBuilt = true
     }
 
     private fun refreshUsageText() {
         for (item in store.homeItems()) {
             if (item.type != "app" || item.tier != 2) continue
-            tiles[item.id]?.usage = Rank.usageText(this, store, item.pkg)
+            tiles[item.id]?.usage = Rank.usageText(this, store, item)
         }
     }
 
@@ -720,6 +1094,10 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
                 val img = ImageView(this).apply { setImageDrawable(iconFor(item)) }
                 holder.contentDescription = labelFor(item)
                 holder.addView(img, FrameLayout.LayoutParams(dpi(40), dpi(40), Gravity.CENTER))
+                holder.addView(View(this).apply {
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Badges.COLOR) }
+                    visibility = if (item.type == "app" && Badges.has(item.pkg, item.user)) View.VISIBLE else View.GONE
+                }, FrameLayout.LayoutParams(dpi(9), dpi(9), Gravity.CENTER).apply { leftMargin = dpi(15); bottomMargin = dpi(15) })
                 holder.setOnClickListener { launchItem(item, img) }
                 holder.setOnLongClickListener { dockMenu(item, slot, holder); true }
             } else {
@@ -758,6 +1136,10 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
                 }
                 AppRepo.apps.firstOrNull { it.pkg == item.pkg }?.let { return IconCache.forApp(this, it, pal, store.themed) }
             }
+            "pair" -> {
+                val a = AppRepo.find(item.pkg, item.cls, item.user); val b = AppRepo.findByKey(item.sid)
+                if (a != null && b != null) return pairIcon(a, b)
+            }
             "legacy" -> item.icon?.let { name ->
                 BitmapFactory.decodeFile(File(filesDir, name).path)?.let { return BitmapDrawable(resources, it) }
             }
@@ -775,11 +1157,13 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     private fun labelFor(item: Item): String = when (item.type) {
         "app" -> AppRepo.find(item.pkg, item.cls, item.user)?.label ?: ""
+        "pair" -> listOfNotNull(AppRepo.find(item.pkg, item.cls, item.user)?.label, AppRepo.findByKey(item.sid)?.label).joinToString(" + ")
         else -> item.label ?: ""
     }
 
     private fun widgetView(item: Item): View? {
-        val info = awm.getAppWidgetInfo(item.widgetId) ?: return null
+        val info = awm.getAppWidgetInfo(item.widgetId) ?: return missingWidget(item)
+        if (item.pkg == null) { item.pkg = info.provider.packageName; item.cls = info.provider.className; item.user = getSystemService(android.os.UserManager::class.java).getSerialNumberForUser(info.profile) }
         val hv = widgetViews.getOrPut(item.widgetId) {
             (host.createView(this, item.widgetId, info) as WidgetHostView).also { v ->
                 v.outlineProvider = object : ViewOutlineProvider() {
@@ -801,8 +1185,31 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         return hv
     }
 
+    private val missing = HashMap<Long, View>()
+
+    /** Android ties widgets to one install, so after a restore each one is put back with a tap, in the place it had. */
+    private fun missingWidget(item: Item): View? {
+        val pkg = item.pkg ?: return null
+        return missing.getOrPut(item.id) {
+            val user = AppRepo.userByKey(this, item.user)
+            val name = try { packageManager.getApplicationLabel(AppRepo.launcherApps(this).getApplicationInfo(pkg, 0, user)).toString() } catch (_: Exception) { null }
+            text(this, if (name == null) "Install the app for this widget, then tap" else "Tap to put back the $name widget", 14f, look.text).apply {
+                gravity = Gravity.CENTER; setPadding(dpi(12), dpi(8), dpi(12), dpi(8)); background = GlassDrawable(look, dp(22f))
+                setOnClickListener {
+                    val p = try { awm.getInstalledProvidersForPackage(pkg, user).firstOrNull { it.provider.className == item.cls } } catch (_: Exception) { null }
+                    if (p == null) toast("That widget isn't on this phone") else { pendingItem = item; addWidget(p) }
+                }
+                setOnLongClickListener { widgetMenu(item, it); true }
+            }
+        }
+    }
+
+    /** The place waiting for the widget that is being put back. */
+    private var pendingItem: Item? = null
+
     /** `tier` null hands the size back to the launcher. */
     private fun pinSize(item: Item, tier: Int?) {
+        if (store.own(item.page)) { item.tier = tier ?: 0; first("a${item.id}"); commitRebuild(); return }
         if (tier == null) item.pinned = false
         else {
             val cap = when (tier) { 2 -> store.bigCount; 1 -> store.medCount; else -> Int.MAX_VALUE }
@@ -822,12 +1229,16 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         try {
             when (item.type) {
                 "app" -> AppRepo.find(item.pkg, item.cls, item.user)?.let {
-                    item.pkg?.let { p -> store.bumpLaunch(p) }
+                    store.bumpLaunch(it.useKey)
                     AppRepo.launch(this, it, v)
                 }
                 "shortcut" -> {
                     val b = android.app.ActivityOptions.makeScaleUpAnimation(v, 0, 0, v.width, v.height).toBundle()
                     AppRepo.launcherApps(this).startShortcut(item.pkg!!, item.sid!!, AppRepo.rectOf(v), b, AppRepo.userByKey(this, item.user))
+                }
+                "pair" -> {
+                    val a = AppRepo.find(item.pkg, item.cls, item.user); val b = AppRepo.findByKey(item.sid)
+                    if (a != null && b != null) Pairs.open(this, a, b) else toast("One of these apps is gone")
                 }
                 "legacy" -> startActivity(Intent.parseUri(item.uri, 0).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
@@ -876,7 +1287,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         return packageManager.getLaunchIntentForPackage(LENS)
     }
 
-    private fun refreshLens() { lensIcon.visibility = if (lensIntent() != null) View.VISIBLE else View.GONE }
+    private fun refreshLens() { searchPill.hasLens = lensIntent() != null; searchPill.style(store, look) }
 
     private fun openLens() {
         val i = lensIntent()
@@ -897,7 +1308,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             Intent("com.samsung.intent.action.WALLPAPER_SETTING"),
             Intent().setComponent(ComponentName("com.samsung.android.app.dressroom", "com.samsung.android.app.dressroom.presentation.settings.WallpaperSettingActivity"))
         )
-        for (i in tries) {
+        for (i in tries + Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Wallpaper")) {
             try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (e: Exception) { Log.w(TAG, "wallpaper intent failed: $i", e) }
         }
         val pick = Intent(Intent.ACTION_PICK).setType("image/*")
@@ -940,7 +1351,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     // ------------------------------------------------------------------ HomeRoot.Listener
 
     override fun onTouchStart() = drawer.finishClosing()
-    override fun gesturesEnabled() = menuCard == null && !drawer.isOpen
+    override fun gesturesEnabled() = menuCard == null && frame == null && pagesView == null && !drawer.isOpen && !curtain.isOpen && !ai.isOpen
     override fun onSwipeUpStart() { drawer.dragFromHome(0f) }
     override fun onSwipeUpMove(dy: Float) { drawer.dragFromHome(dy) }
     override fun onSwipeUpEnd(dy: Float, vy: Float) {
@@ -949,17 +1360,477 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         drawer.settle(open, -vy)
     }
     override fun onSwipeDown() { expandNotifications() }
-    override fun onSwipeRight() {
-        val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastDiscover < 900) return
-        lastDiscover = now
-        if (!feed.openDiscoverApp()) toast("Google app not found")
+
+    // ---- the pages beside the home screen: Discover on the left, the AI page on the right
+
+    private var side: SidePanel? = null
+
+    override fun onSideStart(right: Boolean): Boolean {
+        fromPage = pager.page
+        // The pages come first. Discover is before the first one, and the AI page after the last.
+        turning = if (right) fromPage > 0 else fromPage < pager.stops - 1
+        if (turning) return true
+        side = if (right) curtain.also { it.night = isNight } else ai.also { it.refresh() }
+        return true
     }
-    private var lastDiscover = 0L
+    private var turning = false
+    private var fromPage = 0
+    override fun onSideMove(dx: Float) { if (turning) { pager.drag(fromPage, dx); return }; side?.let { it.drag((if (it === curtain) dx else -dx) / max(1, root.width)) } }
+    override fun onSideEnd(dx: Float, vx: Float) { if (turning) { turning = false; pager.release(fromPage, vx); return }; side?.release(vx); side = null }
+
+    /** The home screen makes room for the page coming in: it moves along, slower, and fades. */
+    private fun besideHome(p: Float, dir: Int) {
+        val layer = if (p > 0f && p < 1f) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_NONE
+        if (content.layerType != layer) content.setLayerType(layer, null)
+        content.translationX = dir * p * content.width * 0.28f
+        content.alpha = 1f - p
+        val vis = if (p >= 1f) View.INVISIBLE else View.VISIBLE
+        if (content.visibility != vis) content.visibility = vis
+    }
+
+    val shelfModel get() = drawer.model
+
+    fun openAi() { ai.refresh(); ai.settle(true, 0f) }
+
+    fun speakPrompt() {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, "Say your prompt")
+        try { startActivityForResult(i, REQ_SPEAK) } catch (_: Exception) { toast("Voice typing isn't available") }
+    }
+
+    /** Makes a saved prompt, or changes [old]. */
+    fun savePrompt(words: String, old: SavedPrompt?, done: () -> Unit) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dpi(24), dpi(8), dpi(24), 0) }
+        val name = EditText(this).apply { setSingleLine(true); hint = "Name"; setText(old?.title ?: ""); inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES }
+        val body = EditText(this).apply {
+            hint = "Prompt. {clipboard} is swapped for what you copied"; setText(old?.text ?: words); minLines = 3; maxLines = 8; gravity = Gravity.TOP
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        box.addView(name, LinearLayout.LayoutParams(-1, -2)); box.addView(body, LinearLayout.LayoutParams(-1, -2))
+        MaterialAlertDialogBuilder(this).setTitle(if (old == null) "Save a prompt" else "Edit prompt").setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val t = body.text.toString().trim()
+                if (t.isEmpty()) return@setPositiveButton
+                val p = SavedPrompt(name.text.toString().trim().ifEmpty { t.lineSequence().first().take(40) }, t)
+                val list = store.prompts
+                store.prompts = if (old == null) listOf(p) + list else list.map { if (it.title == old.title && it.text == old.text) p else it }
+                done()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    fun promptMenu(p: SavedPrompt, v: View, done: () -> Unit) {
+        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        fun rest() = store.prompts.filter { it.title != p.title || it.text != p.text }
+        showMenu(AppRepo.rectOf(v), listOf(
+            MenuEntry("Edit") { savePrompt("", p, done) },
+            MenuEntry("Move to top") { store.prompts = listOf(p) + rest(); done() },
+            MenuEntry("Delete") { store.prompts = rest(); done() }
+        ), p.title)
+    }
+
+    private var assistantName: String? = null
+    override fun assistant(): String? = (assistantName ?: (Assistants.chosen(this, store, drawer.model)?.label ?: "").also { assistantName = it }).ifEmpty { null }
+
+    override fun onPauseWork(on: Boolean) { if (!Profiles.pause(this, on)) toast("Android didn't allow that") }
+
+    // ---- quick actions
+
+    fun quickMenu(v: View) {
+        val list = with(QuickAction) { store.qaMore }.mapTo(ArrayList()) { m -> MenuEntry(m.name, readable(QuickAction.iconOf(this, pal, look.text, m.target))) { centre.open(v, m.target) } }
+        if (list.isNotEmpty()) list.add(MenuEntry("", sep = true))
+        list.add(MenuEntry("Edit quick actions") { centre.edit() })
+        hold(null, null, v, true)
+        showMenu(AppRepo.rectOf(v), list, "Quick actions")
+    }
+
+    private var torchOn = false
+
+    /** The quick actions Tiffin does itself. */
+    fun quickDo(what: String) {
+        when (what) {
+            "do:ai" -> openAi()
+            "do:voice" -> { openAi(); speakPrompt() }
+            "do:lens" -> openLens()
+            "do:discover" -> { curtain.night = isNight; curtain.settle(true, 0f) }
+            "do:timer" -> if (!launchFirst(Intent(AlarmClock.ACTION_SET_TIMER), Intent(AlarmClock.ACTION_SHOW_TIMERS))) toast("Clock app not found")
+            "do:event" -> if (!launchFirst(Intent(Intent.ACTION_INSERT, android.provider.CalendarContract.Events.CONTENT_URI))) toast("No calendar app found")
+            "do:torch" -> try {
+                val cm = getSystemService(android.hardware.camera2.CameraManager::class.java)
+                val id = cm.cameraIdList.first { cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
+                // The torch may have been switched in quick settings, so its real state is asked for first.
+                cm.registerTorchCallback(mainExecutor, object : android.hardware.camera2.CameraManager.TorchCallback() {
+                    override fun onTorchModeChanged(c: String, on: Boolean) {
+                        if (c != id) return
+                        cm.unregisterTorchCallback(this)
+                        torchOn = !on
+                        try { cm.setTorchMode(id, torchOn) } catch (_: Exception) { toast("The camera is using the light") }
+                    }
+                })
+            } catch (_: Exception) { toast("This phone has no torch") }
+        }
+    }
+
+    // ---- dragging things into place
+
+    private class Spot(val i: Item, val c: String, val col: Int, val row: Int, val page: Int, val tier: Int)
+    private sealed class Target {
+        object Away : Target()
+        class Dock(val slot: Int) : Target()
+        class Home(val col: Int, val row: Int, val page: Int) : Target()
+        fun same(o: Target?) = this === o || (this is Dock && o is Dock && slot == o.slot) || (this is Home && o is Home && col == o.col && row == o.row && page == o.page)
+    }
+
+    private var heldItem: Item? = null
+    private var heldApp: AppEntry? = null
+    private var heldView: View? = null
+    private var heldCentre = false
+    private var heldSearch = false
+    /** The place the search bar would get now, while it is dragged. */
+    private var searchSpot = -1
+    /** The drag has made a page at the end. */
+    private var madePage = false
+    /** -1 or 1 while the finger is at a side of the screen, waiting to turn the page. */
+    private var edge = 0
+    private var fingerX = 0f
+    private var fingerY = 0f
+
+    private fun first(key: String?) = bentos.forEach { it.first = key }
+    /** Where everything is, by key: column, row and page. */
+    private fun cellsNow(): Map<String, IntArray> = HashMap<String, IntArray>().also { out ->
+        bentos.forEachIndexed { p, b -> for ((k, c) in b.cells()) out[k] = intArrayOf(c[0], c[1], p) }
+    }
+    /** The grid on screen once its page is in place, whatever the pages are doing right now. */
+    private fun gridRect(page: Int): Rect = AppRepo.rectOf(pager).let { p -> val b = bentos[page]; val x = p.left + pager.restX(page + lead) + b.left; Rect(x, p.top + b.top, x + b.width, p.top + b.bottom) }
+
+    /** From sizes by use to the user's own layout, without anything moving. */
+    private fun makeOwn() {
+        if (store.arranged) return
+        for (i in store.homeItems()) if (i.page == 0) { i.col = -1; i.row = -1 }
+        store.qaCell = intArrayOf(-1, -1, 0)
+        adoptCells()
+        store.arranged = true
+        bentos[0].arranged = true
+    }
+
+    private val turnPage = Runnable {
+        if (ghost == null || edge == 0) return@Runnable
+        val to = pager.page + edge
+        if (to == pager.stops && !madePage && dragItem != null) { madePage = true; store.pages = bentos.size + 1; syncPages(); bentos.last().arranged = true }
+        // With two pages side by side, a new one can come in without there being another stop.
+        if (to in 0 until pager.stops || (madePage && to == pager.stops)) {
+            root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            pager.goTo(to, true)
+            target = null
+            root.postDelayed({ if (ghost != null) { onDragMove(fingerX, fingerY); if (edge != 0) root.postDelayed(turnAgain, 500) } }, 260)
+        }
+    }
+    private val turnAgain: Runnable = Runnable { turnPage.run() }
+
+    private var dragItem: Item? = null
+    private var dragCentre = false
+    private var dragNew = false
+    private var before: List<Spot> = emptyList()
+    private var centreCell = intArrayOf(-1, -1, 0)
+    private var centreBefore = intArrayOf(-1, -1, 0)
+    private var wasArranged = false
+    private var target: Target? = null
+    private var ghost: ImageView? = null
+    private var bin: TextView? = null
+    private var grabX = 0f
+    private var grabY = 0f
+
+    /** Something is being held. If the finger moves now, it is dragged; if it lifts, its menu stays. */
+    private fun hold(item: Item?, app: AppEntry?, v: View?, quick: Boolean = false, search: Boolean = false) {
+        heldItem = item; heldApp = app; heldView = v; heldCentre = quick; heldSearch = search
+        root.armDrag()
+    }
+
+    private fun spanOf(i: Item?): IntArray = when {
+        i == null -> intArrayOf(2, 1)
+        i.type == "widget" -> intArrayOf(i.spanX.coerceIn(1, 6), i.spanY.coerceIn(1, 6))
+        i.tier == 2 -> intArrayOf(2, 2)
+        i.tier == 1 -> intArrayOf(2, 1)
+        else -> intArrayOf(1, 1)
+    }
+
+    /** Takes over the places the tiles have on screen, so going from the automatic layout to the user's own moves nothing. */
+    private fun adoptCells() {
+        centreCell = store.qaCell
+        val cells = cellsNow()
+        for (i in store.homeItems()) if (i.row < 0) cells[keyOf(i)]?.let { i.col = it[0]; i.row = it[1] }
+        if (centreCell[1] < 0) cells["centre"]?.let { centreCell = it }
+    }
+
+    private fun keyOf(i: Item) = (if (i.type == "widget") "w" else "a") + i.id
+
+    /** Saves the places the grid gave to things that had none, or that had to move aside. */
+    private fun keepCells() {
+        val cells = cellsNow()
+        var changed = false
+        for (i in store.homeItems()) if (store.own(i.page)) cells[keyOf(i)]?.let { if (i.col != it[0] || i.row != it[1]) { i.col = it[0]; i.row = it[1]; changed = true } }
+        if (store.arranged) cells["centre"]?.let { centreCell = it; if (!it.contentEquals(store.qaCell)) store.qaCell = it }
+        if (changed) store.save()
+    }
+
+    override fun onDragStart(x: Float, y: Float) {
+        val v = heldView
+        val app = heldApp
+        dismissMenu()
+        if (heldSearch) { dragSearch(y); return }
+        wasArranged = store.arranged
+        makeOwn()
+        madePage = false; edge = 0
+        val at = heldItem ?: app?.let { a -> store.homeItems().firstOrNull { it.type == "app" && it.pkg == a.pkg && it.cls == a.cls && it.user == a.serial } }
+        dragNew = at == null && !heldCentre
+        before = store.items.map { Spot(it, it.container, it.col, it.row, it.page, it.tier) }
+        centreBefore = centreCell
+        dragCentre = heldCentre
+        dragItem = if (heldCentre) null else at ?: Item(store.nextId(), "app", "drag", -1, -1).apply { pkg = app!!.pkg; cls = app.cls; user = app.serial }.also { store.items.add(it) }
+        // A picture of the thing follows the finger; the thing itself is hidden until it lands.
+        val shot: Drawable? = if (app != null) IconCache.forApp(this, app, pal, store.themed) else v?.takeIf { it.width > 0 }?.let {
+            pictureOf(it)?.let { b -> BitmapDrawable(resources, b) }
+        }
+        val gw = if (app != null) dpi(56) else v?.width ?: dpi(56)
+        val gh = if (app != null) dpi(56) else v?.height ?: dpi(56)
+        val o = IntArray(2); overlay.getLocationOnScreen(o)
+        if (app != null || v == null) { grabX = gw / 2f; grabY = gh / 2f } else {
+            val p = AppRepo.rectOf(v)
+            grabX = (x + o[0] - p.left).coerceIn(0f, gw.toFloat()); grabY = (y + o[1] - p.top).coerceIn(0f, gh.toFloat())
+        }
+        ghost = ImageView(this).apply { setImageDrawable(shot); alpha = 0.94f; pivotX = grabX; pivotY = grabY }.also {
+            overlay.addView(it, FrameLayout.LayoutParams(gw, gh))
+            it.x = x - grabX; it.y = y - grabY
+            it.animate().scaleX(1.08f).scaleY(1.08f).setDuration(120).start()
+        }
+        bin = text(this, if (dragNew) "Cancel" else if (dragCentre) "Hide" else "Remove", 15f, look.text, true).apply {
+            gravity = Gravity.CENTER; background = GlassDrawable(Look(false), dp(24f), strong = true); setTextColor(Color.WHITE)
+            alpha = 0f; translationY = -dp(20f)
+        }.also {
+            overlay.addView(it, FrameLayout.LayoutParams(dpi(170), dpi(48), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = sysTop + dpi(6) })
+            it.animate().alpha(1f).translationY(0f).setDuration(160).start()
+        }
+        bentos.forEach { it.quick = true }
+        target = null
+        if (drawer.isOpen) drawer.close(true)
+    }
+
+    override fun onDragMove(x: Float, y: Float) {
+        if (searchSpot >= 0) { fingerX = x; dragSearch(y); return }
+        val g = ghost ?: return
+        g.x = x - grabX; g.y = y - grabY
+        fingerX = x; fingerY = y
+        val side = if (x < dp(22f)) -1 else if (x > root.width - dp(22f)) 1 else 0
+        if (side != edge) { edge = side; root.removeCallbacks(turnPage); root.removeCallbacks(turnAgain); if (side != 0) root.postDelayed(turnPage, 450) }
+        val now = targetAt(x, y)
+        if (now.same(target)) return
+        val first = target == null
+        target = now
+        if (!first) root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        preview(now)
+    }
+
+    private fun targetAt(x: Float, y: Float): Target {
+        if (y < sysTop + dp(62f)) return Target.Away
+        val r = IntArray(2); root.getLocationOnScreen(r)
+        val d = AppRepo.rectOf(dock)
+        if (!dragCentre && dragItem?.type != "widget" && y + r[1] > d.top - dp(12f)) {
+            val slot = ((x + r[0] - d.left - dp(8f)) / ((d.width() - dp(16f)) / Store.DOCK)).toInt().coerceIn(0, Store.DOCK - 1)
+            return Target.Dock(slot)
+        }
+        val s = spanOf(dragItem)
+        // Measured from the middle of the tile, so it lands where it looks like it will.
+        val g = ghost!!
+        val mid = g.x + g.layoutParams.width / 2f + r[0]
+        // The page under the tile, or the nearest one: either side of the crease will do.
+        val page = shownPages().minBy { abs(gridRect(it).centerX() - mid) }
+        val b = gridRect(page); val grid = bentos[page]
+        val px = grid.sizeOf(s[0], s[1])
+        val cx = mid - b.left
+        val cy = g.y + g.layoutParams.height / 2f + r[1] - b.top
+        val c = grid.cellAt(cx - px[0] / 2, cy - px[1] / 2, s[0], s[1])
+        return Target.Home(c[0], c[1], page)
+    }
+
+    private fun putBack() {
+        for (s in before) { s.i.container = s.c; s.i.col = s.col; s.i.row = s.row; s.i.page = s.page; s.i.tier = s.tier }
+        centreCell = centreBefore
+    }
+
+    /** Shows how things would lie if the finger were lifted now. */
+    private fun preview(t: Target) {
+        putBack()
+        val item = dragItem
+        bin?.background = if (t is Target.Away) rect(0xF2C5402F.toInt(), dp(24f)) else GlassDrawable(Look(false), dp(24f), strong = true)
+        for (s in 0 until Store.DOCK) dock.getChildAt(s).background = if (t is Target.Dock && t.slot == s) rect(look.press, dp(22f)) else null
+        when (t) {
+            is Target.Home -> {
+                if (item != null) { if (item.container != "home") item.tier = 0; item.container = "home"; item.col = t.col; item.row = t.row; item.page = t.page; first(keyOf(item)) }
+                else { centreCell = intArrayOf(t.col, t.row, t.page); first("centre") }
+            }
+            else -> if (item != null) { item.container = "drag"; first(null) }
+        }
+        rebuildBento(true)
+        populateDock()
+    }
+
+    override fun onDragEnd(x: Float, y: Float, cancelled: Boolean) {
+        if (searchSpot >= 0) {
+            if (!cancelled) store.searchPos = searchSpot
+            searchSpot = -1; heldSearch = false
+            placeSearch()
+            searchPill.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(140).start()
+            return
+        }
+        root.removeCallbacks(turnPage); root.removeCallbacks(turnAgain); edge = 0
+        val t = if (cancelled) null else target
+        val item = dragItem
+        val key = item?.let { keyOf(it) } ?: "centre"
+        var remove: Item? = null
+        var hideTile = false
+        when {
+            t is Target.Home -> {
+                val cells = cellsNow()
+                for (i in store.homeItems()) cells[keyOf(i)]?.let { i.col = it[0]; i.row = it[1] }
+                cells["centre"]?.let { centreCell = it; store.qaCell = it }
+                // Nothing on the first page was touched, so it can go on sorting itself by use.
+                if (!wasArranged && item != null && t.page > 0 && before.none { it.i === item && it.c == "home" && it.page == 0 }) { store.arranged = false; bentos[0].arranged = false }
+            }
+            t is Target.Dock && item != null -> {
+                val was = before.firstOrNull { it.i === item }
+                val there = store.dockItem(t.slot)
+                putBack()
+                if (there != null && there !== item) {
+                    if (was?.c == "dock") there.col = was.col else { there.container = "home"; there.tier = 0; there.col = was?.col ?: -1; there.row = was?.row ?: -1; there.page = was?.page ?: shownPages().first() }
+                }
+                item.container = "dock"; item.col = t.slot; item.row = 0
+            }
+            else -> {
+                putBack()
+                if (dragNew) store.items.remove(item) else if (t is Target.Away) { if (item != null) remove = item else hideTile = true }
+                if (!wasArranged) { store.arranged = false; bentos[0].arranged = false }
+            }
+        }
+        for (s in 0 until Store.DOCK) dock.getChildAt(s).background = null
+        val firstTime = !wasArranged && store.arranged
+        bin?.let { b -> b.animate().alpha(0f).setDuration(120).withEndAction { overlay.removeView(b) }.start() }
+        bin = null
+        bentos.forEach { it.quick = false }
+        first(if (t is Target.Home) key else null)
+        val g = ghost; ghost = null
+        target = null; before = emptyList(); heldItem = null; heldApp = null; heldView = null; heldCentre = false
+        fun land() {
+            dragItem = null; dragCentre = false
+            if (madePage && store.homeItems().none { it.page == bentos.size - 1 }) { store.pages = bentos.size - 1 }
+            madePage = false
+            if (hideTile) { store.qaHidden = true; toast("Quick action hidden. Bring it back in Launcher settings") }
+            if (remove != null) removeItem(remove) else { store.save(); populate(true) }
+            if (firstTime) toast("Tiles now stay where you put them")
+        }
+        val to = if (t is Target.Home) bentos[t.page].spotOf(key) else null
+        if (g == null || to == null) { g?.let { overlay.removeView(it) }; land(); return }
+        val b = gridRect((t as Target.Home).page); val r = IntArray(2); root.getLocationOnScreen(r)
+        val tile = !(dragNew || before.isNotEmpty())
+        g.animate().x(b.left - r[0] + to.centerX() - g.width / 2f).y(b.top - r[1] + to.centerY() - g.height / 2f)
+            .scaleX(1f).scaleY(1f).setDuration(if (tile) 150 else 130).withEndAction { land(); overlay.removeView(g) }.start()
+    }
+
+    /** Moves the search bar to the place nearest to the finger. */
+    private fun dragSearch(y: Float) {
+        if (searchSpot < 0) searchPill.animate().alpha(0.85f).scaleX(1.05f).scaleY(1.05f).setDuration(120).start()
+        val r = IntArray(2); root.getLocationOnScreen(r)
+        val d = AppRepo.rectOf(dock); val g = AppRepo.rectOf(bentos[0])
+        val now = when {
+            wide && y + r[1] > d.top - searchPill.height -> 2
+            wide && y < sysTop + dp(60f) -> 0
+            wide && !stand && pager.page == 0 && fingerX < root.width / 2f && y > sysTop + dp(80f) -> 1
+            wide -> if (searchSpot < 0) store.searchPos else searchSpot
+            y + r[1] > d.centerY() -> 3
+            y + r[1] > d.top - searchPill.height * 2.2f -> 2
+            pager.page == 0 && y > sysTop + dp(80f) && y + r[1] < g.top + searchPill.height * 1.5f -> 1
+            y < sysTop + dp(80f) -> 0
+            else -> if (searchSpot < 0) store.searchPos else searchSpot
+        }
+        if (now == searchSpot) return
+        if (searchSpot >= 0) root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        searchSpot = now
+        placeSearch(now)
+    }
+
+    // ---- pulling the sides of a tile
+
+    private var frame: ResizeFrame? = null
+    private var sized: Item? = null
+    /** Column, row, width and height when the pull began. */
+    private var sizeFrom = intArrayOf(0, 0, 1, 1)
+
+    /** Shows the frame around a held tile or widget, over its menu. */
+    private fun frameFor(item: Item) {
+        val at = spotInOverlay(keyOf(item)) ?: return
+        sized = item
+        frame = ResizeFrame(this, look, ::pullSide, {
+            menuCard?.let { overlay.removeView(it) }; menuCard = null
+            if (item.page == 0) { val was = store.arranged; makeOwn(); if (!was) toast("Tiles now stay where you put them") }
+            val c = cellsNow()[keyOf(item)] ?: intArrayOf(item.col, item.row, item.page)
+            val s = spanOf(item)
+            item.col = c[0]; item.row = c[1]
+            sizeFrom = intArrayOf(c[0], c[1], s[0], s[1])
+            bentos.forEach { it.quick = true }
+        }, {
+            bentos.forEach { it.quick = false }
+            commitRebuild()
+            spotInOverlay(keyOf(item))?.let { frame?.fit(it, true) }
+        }).also { overlay.addView(it, FrameLayout.LayoutParams(-1, -1)); it.fit(at, false); it.alpha = 0f; it.animate().alpha(1f).setDuration(140).start() }
+    }
+
+    private fun spotInOverlay(key: String): android.graphics.RectF? {
+        val page = shownPages().firstOrNull { bentos[it].spotOf(key) != null } ?: return null
+        val s = bentos[page].spotOf(key) ?: return null
+        val b = gridRect(page); val r = IntArray(2); overlay.getLocationOnScreen(r)
+        return android.graphics.RectF(s).apply { offset((b.left - r[0]).toFloat(), (b.top - r[1]).toFloat()) }
+    }
+
+    private fun pullSide(side: Int, dx: Float, dy: Float) {
+        val item = sized ?: return
+        val bento = bentos[item.page.coerceIn(bentos.indices)]
+        val (c0, r0, w0, h0) = sizeFrom
+        val across = side == ResizeFrame.LEFT || side == ResizeFrame.RIGHT
+        val steps = Math.round(if (across) dx / bento.pitchX else dy / bento.pitchY)
+        var w = w0; var h = h0
+        when (side) {
+            ResizeFrame.RIGHT -> w = (w0 + steps).coerceIn(1, BentoView.COLS - c0)
+            ResizeFrame.LEFT -> w = (w0 - steps).coerceIn(1, c0 + w0)
+            ResizeFrame.BOTTOM -> h = (h0 + steps).coerceIn(1, maxOf(1, bento.rows - r0))
+            else -> h = (h0 - steps).coerceIn(1, r0 + h0)
+        }
+        if (item.type == "widget") { if (item.spanX == w && item.spanY == h) return; item.spanX = w; item.spanY = h }
+        else {
+            // Apps come in three sizes: 1 by 1, 2 by 1 and 2 by 2.
+            val big = if (across) (if (w < 2) 0 else if (h0 == 2) 2 else 1) else if (h >= 2) 2 else if (w0 >= 2) 1 else 0
+            if (item.tier == big) return
+            item.tier = big
+            val s = spanOf(item); w = s[0]; h = s[1]
+        }
+        item.col = (if (side == ResizeFrame.LEFT) c0 + w0 - w else c0).coerceIn(0, BentoView.COLS - w)
+        item.row = (if (side == ResizeFrame.TOP) r0 + h0 - h else r0).coerceAtLeast(0)
+        root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        first(keyOf(item))
+        rebuildBento(true)
+    }
+
+    private fun showBadges() {
+        for (i in store.homeItems()) if (i.type == "app") tiles[i.id]?.badge = Badges.has(i.pkg, i.user)
+        for (s in 0 until Store.DOCK) {
+            val i = store.dockItem(s)
+            (dock.getChildAt(s) as FrameLayout).getChildAt(1)?.visibility = if (i?.type == "app" && Badges.has(i.pkg, i.user)) View.VISIBLE else View.GONE
+        }
+        drawer.dotsChanged()
+    }
+
     override fun onEmptyLongPress(x: Float, y: Float) {
         val rl = IntArray(2); root.getLocationOnScreen(rl)
         val r = Rect(rl[0] + x.toInt(), rl[1] + y.toInt(), rl[0] + x.toInt(), rl[1] + y.toInt())
         showMenu(r, listOf(
+            MenuEntry("Home pages") { openPages() },
             MenuEntry("Widgets") { pickWidget() },
             MenuEntry("Add app") { pickApp("Add to home screen") { e -> addToHome(e) } },
             MenuEntry("Remove from home") { pickRemove() },
@@ -990,18 +1861,20 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     // ------------------------------------------------------------------ ShelfDrawer.Host
 
     override fun onDrawerApp(e: AppEntry, v: View, at: Rect) {
-        store.bumpLaunch(e.pkg)
+        store.bumpLaunch(e.useKey)
         AppRepo.launch(this, e, v, at)
     }
 
     override fun onDrawerAppMenu(e: AppEntry, anchor: Rect) {
         val entries = shortcutEntries(e, null)
+        besideEntry(e)?.let { entries.add(it) }
         uninstallEntry(e)?.let { entries.add(it) }
         widgetsEntry(e)?.let { entries.add(it) }
         entries.add(MenuEntry("Add to home") { addToHome(e) })
         entries.add(MenuEntry("Move to shelf") { shelfMenu(e, anchor) })
         entries.add(MenuEntry("Hide") { hideApp(e) })
         entries.add(MenuEntry("App info") { AppRepo.appInfo(this, e) })
+        hold(null, e, null)
         showMenu(anchor, entries, e.label)
     }
 
@@ -1106,7 +1979,8 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
                     ?.setPrimaryClip(android.content.ClipData.newPlainText("Answer", h.copy))
                 toast("Copied")
             }
-            is Hit.App -> { store.bumpLaunch(h.e.pkg); AppRepo.launch(this, h.e, null) }
+            is Hit.Ask -> Assistants.chosen(this, store, drawer.model)?.let { Assistants.send(this, it, h.query) }
+            is Hit.App -> { store.bumpLaunch(h.e.useKey); AppRepo.launch(this, h.e, null) }
             is Hit.Person -> launchFirst(Intent(Intent.ACTION_VIEW, h.uri))
             is Hit.Web -> {
                 val q = Uri.encode(h.query)
@@ -1144,7 +2018,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     private fun showMenu(anchor: Rect, entries: List<MenuEntry>, title: String? = null) {
         dismissMenu()
         // over the drawer the menu is always dark glass, whatever the wallpaper
-        val look = if (drawer.isOpen) Look(false) else this.look
+        val look = if (drawer.isOpen || ai.isOpen) Look(false) else this.look
         val rl = IntArray(2); root.getLocationOnScreen(rl)
         val scrim = View(this).apply { isClickable = true; setOnClickListener { dismissMenu() } }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dpi(8), 0, dpi(8)) }
@@ -1193,9 +2067,15 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         if (list.measuredHeight > h) { card.isVerticalFadingEdgeEnabled = true; card.setFadingEdgeLength(dpi(56)) }
         overlay.addView(scrim, FrameLayout.LayoutParams(-1, -1))
         overlay.addView(card, FrameLayout.LayoutParams(w, h))
-        val x = (anchor.centerX() - rl[0] - w / 2).coerceIn(dpi(12), max(dpi(12), rootW - w - dpi(12)))
+        var x = (anchor.centerX() - rl[0] - w / 2).coerceIn(dpi(12), max(dpi(12), rootW - w - dpi(12)))
         var y = anchor.bottom - rl[1] + dpi(8)
         if (y + h > bottom) y = anchor.top - rl[1] - h - dpi(8)
+        if (rootW >= dpi(600)) {
+            // Unfolded there is room next to what is held, so the menu doesn't cover it.
+            val before = anchor.left - rl[0] - w - dpi(8); val after = anchor.right - rl[0] + dpi(8)
+            val fits = listOf(before, after).filter { it >= dpi(12) && it + w <= rootW - dpi(12) }
+            if (fits.isNotEmpty()) { x = if (anchor.centerX() - rl[0] > rootW / 2) fits.first() else fits.last(); y = anchor.centerY() - rl[1] - h / 2 }
+        }
         y = y.coerceIn(top, max(top, bottom - h))
         card.x = x.toFloat(); card.y = y.toFloat()
         card.alpha = 0f; card.scaleX = 0.92f; card.scaleY = 0.92f
@@ -1206,7 +2086,8 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     private fun dismissMenu() {
         menuCard?.let { overlay.removeView(it) }
         menuScrim?.let { overlay.removeView(it) }
-        menuCard = null; menuScrim = null
+        frame?.let { overlay.removeView(it) }
+        menuCard = null; menuScrim = null; frame = null; sized = null
     }
 
     /** The app's own shortcuts, as One UI Home shows them, followed by a divider. */
@@ -1263,22 +2144,31 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         val e = if (item.type == "app") AppRepo.find(item.pkg, item.cls, item.user) else null
         val entries = if (e != null) shortcutEntries(e, v) else ArrayList()
         if (e != null) {
+            besideEntry(e)?.let { entries.add(it) }
             uninstallEntry(e)?.let { entries.add(it) }
             widgetsEntry(e)?.let { entries.add(it) }
         }
         entries.add(MenuEntry("Remove from home") { removeItem(item) })
-        if (item.type == "app") entries.add(MenuEntry("Pin size") {
+        if (item.type == "app") entries.add(MenuEntry(if (store.own(item.page)) "Size" else "Pin size") {
+            val own = store.own(item.page)
             fun size(label: String, tier: Int?): MenuEntry {
-                val on = if (tier == null) !item.pinned else item.pinned && item.tier == tier
+                val on = if (own) item.tier == tier else if (tier == null) !item.pinned else item.pinned && item.tier == tier
                 return MenuEntry(if (on) "$label  ✓" else label) { pinSize(item, tier) }
             }
-            showMenu(anchor, listOf(size("Big", 2), size("Medium", 1), size("Small", 0), size("Automatic, by use", null)), "Pin size")
+            showMenu(anchor, listOfNotNull(size("Big", 2), size("Medium", 1), size("Small", 0), if (own) null else size("Automatic, by use", null)), if (own) "Size" else "Pin size")
         })
         if (e != null) {
             entries.add(MenuEntry("Hide") { hideApp(e, item) })
+            // Android only lets the owner's own profile be opened this way.
+            if (!e.work) entries.add(MenuEntry("Notification settings") {
+                launchFirst(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, e.pkg))
+            })
             entries.add(MenuEntry("App info") { AppRepo.appInfo(this, e) })
         }
-        showMenu(anchor, entries, labelFor(item).ifEmpty { null })
+        hold(item, null, v)
+        // Room for the knobs on the frame
+        showMenu(anchor.apply { inset(-dpi(8), -dpi(8)) }, entries, labelFor(item).ifEmpty { null })
+        frameFor(item)
     }
 
     private fun dockMenu(item: Item, slot: Int, v: View) {
@@ -1286,6 +2176,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         val e = if (item.type == "app") AppRepo.find(item.pkg, item.cls, item.user) else null
         val entries = if (e != null) shortcutEntries(e, v) else ArrayList()
         if (e != null) {
+            besideEntry(e)?.let { entries.add(it) }
             uninstallEntry(e)?.let { entries.add(it) }
             widgetsEntry(e)?.let { entries.add(it) }
         }
@@ -1295,18 +2186,23 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             entries.add(MenuEntry("Hide") { hideApp(e, item) })
             entries.add(MenuEntry("App info") { AppRepo.appInfo(this, e) })
         }
+        hold(item, null, v)
         showMenu(AppRepo.rectOf(v), entries, labelFor(item).ifEmpty { null })
     }
 
     private fun widgetMenu(item: Item, v: View) {
         v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-        showMenu(AppRepo.rectOf(v), listOf(
-            MenuEntry("Resize") { pickWidgetSize { sx, sy -> item.spanX = sx; item.spanY = sy; commitRebuild() } },
+        hold(item, null, v)
+        showMenu(AppRepo.rectOf(v).apply { inset(-dpi(8), -dpi(8)) }, listOf(
+            MenuEntry("Choose a size") { pickWidgetSize { sx, sy -> item.spanX = sx; item.spanY = sy; first(keyOf(item)); commitRebuild() } },
             MenuEntry("Remove") { removeItem(item) }
-        ))
+        ), "Pull the sides to resize")
+        frameFor(item)
     }
 
-    private fun removeItem(item: Item) {
+    private fun removeItem(item: Item) { dropItem(item); commitRebuild() }
+
+    private fun dropItem(item: Item) {
         store.items.remove(item)
         try {
             when (item.type) {
@@ -1318,16 +2214,16 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
                 }
             }
         } catch (_: Exception) {}
-        commitRebuild()
     }
 
     // ------------------------------------------------------------------ adding things
 
     private fun addToHome(e: AppEntry) {
         if (store.homeItems().any { it.type == "app" && it.pkg == e.pkg && it.user == e.serial }) { toast("Already on the home screen"); return }
-        val it = Item(store.nextId(), "app", "home", 0, 0).apply { pkg = e.pkg; cls = e.cls; user = e.serial; tier = 0; base = 0 }
+        val it = Item(store.nextId(), "app", "home", -1, -1).apply { pkg = e.pkg; cls = e.cls; user = e.serial; tier = 0; base = 0; page = pageFor(1, 1) }
         store.items.add(it)
         commitRebuild()
+        showPage(it.page)
     }
 
     private fun placeApp(e: AppEntry, container: String, slot: Int) {
@@ -1337,8 +2233,8 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         commitRebuild()
     }
 
-    private fun pickApp(title: String, onPick: (AppEntry) -> Unit) {
-        val rows = AppRepo.visible(store).map { PickRow(it.key, it.label, null, IconCache.forApp(this, it, pal, store.themed)) }
+    private fun pickApp(title: String, only: (AppEntry) -> Boolean = { true }, onPick: (AppEntry) -> Unit) {
+        val rows = AppRepo.visible(store).filter(only).map { PickRow(it.key, it.label, if (it.work) "Work profile" else null, IconCache.forApp(this, it, pal, store.themed)) }
         showPicker(this, pal, title, rows, false) { sel -> AppRepo.findByKey(sel.firstOrNull())?.let(onPick) }
     }
 
@@ -1368,24 +2264,26 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     }
 
     private fun pickWidget(e: AppEntry? = null) {
-        showWidgetPicker(this, pal, awm, e?.pkg, e?.label) { p ->
+        showWidgetPicker(this, pal, awm, e?.pkg, e?.label, e?.user) { p ->
             // the widget's own size in cells maps straight onto the 6-column home grid; Resize changes it later
             val (cw, ch) = widgetCells(this, p)
             pendingSx = cw.coerceIn(1, 6); pendingSy = ch.coerceIn(1, 4)
             if (drawer.isOpen) drawer.close(true)
+            pendingItem = null
             addWidget(p)
         }
     }
 
     private fun addWidget(p: AppWidgetProviderInfo) {
         val id = host.allocateAppWidgetId()
-        if (awm.bindAppWidgetIdIfAllowed(id, p.provider)) {
+        if (awm.bindAppWidgetIdIfAllowed(id, p.profile, p.provider, null)) {
             configureOrPlace(id, p)
         } else {
             pendingId = id; pendingProvider = p
             val i = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, p.provider)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER_PROFILE, p.profile)
             try { startActivityForResult(i, REQ_BIND) } catch (e: Exception) { host.deleteAppWidgetId(id); toast("Can't add that widget") }
         }
     }
@@ -1398,14 +2296,25 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     }
 
     private fun placeWidget(id: Int) {
-        val it = Item(store.nextId(), "widget", "home", 0, 0).apply { spanX = pendingSx; spanY = pendingSy; widgetId = id }
+        val back = pendingItem
+        pendingItem = null
+        if (back != null) {
+            missing.remove(back.id)
+            if (back in store.items) { back.widgetId = id; commitRebuild(); return }
+        }
+        val it = Item(store.nextId(), "widget", "home", -1, -1).apply { spanX = pendingSx; spanY = pendingSy; widgetId = id; page = pageFor(spanX, spanY) }
         store.items.add(it)
         commitRebuild()
+        showPage(it.page)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SPEAK) {
+            data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { ai.put(it, true) }
+            return
+        }
         if (requestCode == REQ_WALL) {
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null) {
@@ -1500,19 +2409,18 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     // ------------------------------------------------------------------ exchange rates
 
-    private val symbols = mapOf("USD" to "$", "EUR" to "€", "GBP" to "£", "JPY" to "¥", "NGN" to "₦", "INR" to "₹", "KRW" to "₩", "CNY" to "¥", "GHS" to "₵", "KES" to "KSh ")
-
     private fun renderRates() {
         val rates = try { store.ratesJson?.let { JSONObject(it) } } catch (_: Exception) { null }
         val codes = Flavor.lineCurrencies(store)
         if (codes.isEmpty()) { ratesLine.text = "Hold to choose currencies"; return }
-        val sb = StringBuilder("$1 → ")
+        val base = store.baseCurrency
+        val sb = StringBuilder(Money.symbols[base] ?: "$base ").append("1 → ")
         var first = true
         for (code in codes) {
-            val v = rates?.optDouble(code, Double.NaN) ?: Double.NaN
+            val v = rates?.let { Money.rate(it, base, code) } ?: Double.NaN
             if (!first) sb.append("  ")
             first = false
-            sb.append(symbols[code] ?: "$code ").append(if (v.isNaN()) "—" else fmtRate(v))
+            sb.append(Money.symbols[code] ?: "$code ").append(if (v.isNaN()) "—" else fmtRate(v))
         }
         if (first) sb.append("…")
         ratesLine.text = sb.toString()
@@ -1558,6 +2466,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         }
         val city = w.place.substringBefore(',').trim().ifEmpty { "your area" }
         weatherLine.text = dotDigits("${w.temp.roundToInt()}° $cond in $city · feels like ${w.feels.roundToInt()}°")
+        if (wide) board.showHours(w)
         renderNotes(w)
     }
 
@@ -1623,7 +2532,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     private fun refreshWeather(force: Boolean) {
         val cached = Weather.from(store.weatherJson)
-        val fresh = !force && cached != null && System.currentTimeMillis() - cached.ts < 20 * 60_000L && !airDue(cached)
+        val fresh = !force && cached != null && (!wide || cached.hours.isNotEmpty()) && System.currentTimeMillis() - cached.ts < 20 * 60_000L && !airDue(cached)
         val start = !fresh && !weatherBusy
         if (start) weatherBusy = true
         if (cached != null) showWeather(cached)

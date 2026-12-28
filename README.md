@@ -11,9 +11,20 @@ A calm home screen for Android that sizes your apps by how much you use them.
 ## What it does
 
 - **Tiles that follow your habits.** The apps you use most get the bigger tiles.
-- **A drawer with shelves.** Your apps are sorted into 16 shelves by what they're for, or shown as one list from A to Z. You can rename shelves, add your own and move apps between them.
-- **A Quick action tile.** The wide tile in the middle opens one thing you choose: a web page, an app, or an app's shortcut such as New note.
-- **The top line.** Weather, air quality and exchange rates for the currencies you pick.
+- **Or a layout of your own.** Hold a tile, an app in the dock or an app in the drawer and drag it. From then on tiles stay where you put them. Launcher settings › Layout goes back to sizing by use.
+- **As many home pages as you like.** Pinch in to see them all, add or remove one, change their order, or get to widgets, wallpaper and settings. Drag a tile to the side of the screen to carry it to the next page. The first page has the clock, and only that one sorts itself by use.
+- **Pull to resize.** Hold a tile or a widget and drag its sides. Apps come in three sizes, and widgets take any size that fits.
+- **Made for phones that fold.** Unfolded, the home screen is a spread of two pages. The clock is on the left with a board under it: what is playing, the weather for the next hours, the apps you used last and pairs of apps. Your tiles are on the right, and the search bar sits next to the dock. The drawer shows shelves and all apps next to each other, and the AI page has two columns. Turned sideways and half open on a table, the clock fills the upper half. Fold the phone and everything is back on one page. Where the phone hides its own dock from other launchers, Tiffin can keep it at the bottom of the unfolded home screen; a switch in the settings takes it away.
+- **Two apps side by side.** Hold an app and choose Open beside to open it next to another one. Tiffin remembers the pair, and you can put it on the home screen as one tile.
+- **A search bar you can change.** Choose its place, look, size, text and buttons, and whether a tap opens Google, Tiffin's own search or the AI page. You can also hold it and drag it up or down.
+- **A drawer with shelves.** Your apps are sorted into 16 shelves by what they're for, or shown as one list from A to Z. The ones you open most come first. You can rename shelves, add your own and move apps between them.
+- **An AI page.** Swipe left past the last page, write or say a prompt once, and send it to any AI app on your phone. It keeps your saved prompts, and can show AI papers and news if you switch that on in Launcher settings. The drawer's search can also ask your AI app.
+- **Discover.** Swipe right for Google Discover. Google only draws its feed inside launchers that are part of the phone, so the Google app opens in its place.
+- **A Quick action tile.** A tap does one thing you choose: ask AI, the torch, a timer, a web page, an app, or an app's shortcut such as New note. Hold it for up to eight more.
+- **Work profile.** Work apps have their own tab in the drawer, a swipe away from the personal ones, with a briefcase on the icon and a button to pause them. Work widgets can be added too, once the app that manages the work profile allows them. In Shelter that is "Allow Widgets in Main Profile", for each app.
+- **Notification dots** that go away once you've opened the app, even when it leaves its notification behind.
+- **Sync with Google Drive.** Keep your layout and settings in a file in your own Drive. It is saved again whenever something changes, and another phone can pick up from it. There is also a plain backup file.
+- **The top line.** Weather, air quality and exchange rates, in your own base currency, for the currencies you pick.
 - **Work hours.** Work apps come first during your hours, and step back after.
 - **Double tap to sleep.** Double-tap an empty spot to turn the screen off.
 - Widgets, search with contacts and a calculator, themed icons, and a dock.
@@ -36,7 +47,7 @@ You need Android 14 or newer.
 
 ## Permissions
 
-Tiffin explains each of the first four on its own screen before Android asks. All four are optional.
+The first five are optional, and Tiffin explains each one before Android asks.
 
 | Permission | What it's for |
 | --- | --- |
@@ -44,8 +55,9 @@ Tiffin explains each of the first four on its own screen before Android asks. Al
 | Approximate location | Weather and air quality where you are. You can type a city instead |
 | Contacts | Showing people in the drawer's search |
 | Accessibility service | Double tap to sleep. It only turns the screen off, and can't read your screen |
+| Notification access | Dots on apps that have something waiting. Tiffin only looks at which app a notification is from and when it came. On an unfolded phone, it also shows what is playing, with buttons to control it |
 | See all apps | Listing your apps. A launcher can't work without it |
-| Internet | Weather, air quality, city search and exchange rates |
+| Internet | Weather, air quality, city search, exchange rates, and the AI news list if you switch it on |
 | Set alarms | Opening your clock app from the time |
 | Set wallpaper | Changing the wallpaper from the home screen |
 | Expand the status bar | Opening notifications with a swipe down |
@@ -54,17 +66,20 @@ Tiffin explains each of the first four on its own screen before Android asks. Al
 
 ## Privacy
 
-Tiffin has no account, no ads and no tracking. It sends nothing anywhere except the weather, air quality and exchange rate requests:
+Tiffin has no account, no ads and no tracking. It sends nothing anywhere except these requests:
 
 | Request | Goes to | What is sent |
 | --- | --- | --- |
 | Weather and air quality | [Open-Meteo](https://open-meteo.com/) | Your approximate position, or the city you chose |
 | City search, only if you type a city for the weather | Open-Meteo | The letters you type |
 | Exchange rates | [Exchange Rate API](https://www.exchangerate-api.com) | Nothing about you |
+| AI papers and news, only if you switch them on, when you open the AI page | [Hugging Face](https://huggingface.co/papers) and [Hacker News search](https://hn.algolia.com/) | Nothing about you |
 
-As with any request, those services can see your IP address. Your name, apps, usage, contacts and settings stay on your phone.
+Sync works through Android's file picker. You choose the file, and the Drive app sends it to your own Drive. Tiffin never sees your Google account. The file holds your layout and settings, along with the name and city you entered.
 
-Some taps open another app, and what you do there is up to that app. The search bar, the microphone, Lens, the weather and the rates open the Google app or your browser.
+As with any request, those services can see your IP address. Your name, apps, usage, contacts and settings stay on your phone, unless you turn on sync.
+
+Some taps open another app, and what you do there is up to that app. A prompt you send to an AI app goes to that app. The search bar, the microphone, Lens, the weather and the rates open the Google app or your browser.
 
 ## Build it yourself
 

@@ -43,6 +43,9 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         fun onDrawerSettings()
         fun onSearchTapped()
         fun onHit(h: Hit)
+        /** The assistant a search can be handed to, or null when there is none. */
+        fun assistant(): String?
+        fun onPauseWork(on: Boolean)
         fun onDrawerProgress(p: Float)
         fun onDrawerOpened()
         fun onDrawerClosed()
@@ -85,7 +88,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         visibility = GONE
     }
     private val pill = FrameLayout(act).apply { background = GlassDrawable(look, act.dp(25f)) }
-    private val field = SearchField(act, pal, "Search apps, contacts, maths, money").apply {
+    private val field = SearchField(act, pal, "Search, calculate or ask AI").apply {
         background = null
         setTextColor(look.text); setHintTextColor(withAlpha(look.text, 0x99))
         highlightColor = 0x558FC2FF
@@ -113,6 +116,40 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
     private val strip = AlphaStrip(act, look)
     private val resultLayout = LinearLayoutManager(act)
     private val resultList = list(resultLayout)
+
+    /** Unfolded: the shelves are on the left half, and all apps on the right one. */
+    private var wide = false
+    private val split get() = wide && !byLetter
+    private fun styleNow() = DrawerStyle(act, store, pal, split, wide)
+
+    fun setSplit(on: Boolean) {
+        wide = on
+        endSlide()
+        style = styleNow()
+        allLayout.spanCount = style.cols
+        shapePages()
+        shelfPlace.read(); letterPlace.read()
+        signature = ""
+        rebuild()
+    }
+
+    /** Gives each list its half, or the whole width. */
+    private fun shapePages() {
+        val half = if (split) resources.displayMetrics.widthPixels / 2 else -1
+        for ((v, side) in listOf(shelfList to Gravity.START, resultList to Gravity.START, allPage to Gravity.END)) v.layoutParams = LayoutParams(half, -1, side)
+        // The tabs go next to the search bar, over the half that lists all apps.
+        (tabs.parent as? ViewGroup)?.removeView(tabs)
+        val m = act.dpi(14)
+        if (wide) bar.addView(tabs, 1, LinearLayout.LayoutParams(0, act.dpi(50), 1f).apply { marginStart = m * 2 })
+        else header.addView(tabs, LinearLayout.LayoutParams(-1, -2).apply { setMargins(m, act.dpi(10), m, 0) })
+        if (split && page == ALL) { basePage = SHELVES; page = SHELVES }
+        if (byLetter && page == SHELVES) { basePage = ALL; page = ALL }
+        showStyle()
+        for (i in SHELVES..RESULTS) viewOf(i).visibility = if (seen(i)) VISIBLE else INVISIBLE
+    }
+
+    private fun seen(i: Int) = i == page || (split && i == ALL)
+    private val bar = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
 
     private var bottomInset = 0
     private var imeInset = 0
@@ -165,7 +202,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
 
     /** Settings may have changed on another screen. */
     fun syncSettings() {
-        val now = DrawerStyle(act, store, pal)
+        val now = styleNow()
         if (seenVersion == store.drawerVersion && now.same(style)) return
         shelfPlace.read(); letterPlace.read()
         seenVersion = store.drawerVersion
@@ -176,6 +213,8 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
             showStyle()
             basePage = if (byLetter) ALL else SHELVES
             if (page != RESULTS) show(basePage, false)
+            style = styleNow(); allLayout.spanCount = style.cols
+            shapePages()
         }
         if (!now.same(style)) {
             style = now
@@ -189,7 +228,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
 
     fun setPalette(p: Pal) {
         pal = p
-        style = DrawerStyle(act, store, p)
+        style = styleNow()
         signature = ""
         rebuild()
     }
@@ -201,11 +240,16 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
     fun rebuild() {
         stale = false
         val work = WorkHours.active(store)
-        val list = ShelfBuilder.build(store, model, usage, work)
-        val apps = AppRepo.visible(store).map { it to AlphaStrip.of(it.label) }
+        val every = AppRepo.visible(store)
+        val hasWork = every.any { it.work }
+        if (!hasWork && AppRepo.complete) workTab = false
+        val mine = if (hasWork) every.filter { it.work == workTab } else every
+        showTabs(hasWork)
+        val list = ShelfBuilder.build(store, model, usage, work, mine)
+        val apps = mine.map { it to AlphaStrip.of(it.label) }
             .sortedWith(compareBy<Pair<AppEntry, Char>> { it.second == '#' }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.first.label })
         val sig = buildString {
-            append(work).append(Fresh.signature())
+            append(work).append(workTab).append(Fresh.signature())
             for (s in list) { append('|').append(s.id).append(s.shelf.name).append(s.group); for (a in s.apps) append(',').append(System.identityHashCode(a)) }
             append('|').append(apps.size)
             for (a in apps) append(',').append(System.identityHashCode(a.first))
@@ -233,6 +277,115 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         rebuild()
     }
 
+    // ---- personal and work
+
+    private var workTab = false
+    private val tabs = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = GONE }
+    private val tabNames = listOf("Personal", "Work profile").mapIndexed { i, s ->
+        text(act, s, 14f, look.text, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(act.dpi(18), 0, act.dpi(18), 0)
+            setOnClickListener { if ((i == 1) != workTab) { beginSlide(); if (leaving != null) settleSlide(true, 0f) else pickTab(i == 1) } }
+        }
+    }
+    private val pauseWork = text(act, "", 13f, ACCENT, true).apply {
+        gravity = Gravity.CENTER
+        setPadding(act.dpi(16), 0, act.dpi(16), 0)
+        background = ripple(look.press, rect(0x1FFFFFFF, act.dp(18f)))
+        setOnClickListener { host.onPauseWork(!Profiles.paused(act)) }
+    }
+
+    private fun showTabs(on: Boolean) {
+        tabs.visibility = if (on) VISIBLE else GONE
+        if (!on) return
+        if (leaving == null) markTabs(if (workTab) 1f else 0f)
+        pauseWork.visibility = if (workTab) VISIBLE else GONE
+        pauseWork.text = if (Profiles.paused(act)) "Turn on" else "Pause"
+        pauseWork.contentDescription = if (Profiles.paused(act)) "Turn work apps on" else "Pause work apps"
+    }
+
+    /** 0 is personal, 1 is work, and the highlight fades from one to the other in between. */
+    private fun markTabs(at: Float) = tabNames.forEachIndexed { i, t ->
+        val on = if (i == 1) at else 1f - at
+        t.background = if (on > 0.01f) rect(withAlpha(ACCENT, (255 * on).toInt()), act.dp(18f)) else null
+        t.setTextColor(androidx.core.graphics.ColorUtils.blendARGB(look.sub or (0xFF shl 24), ON_ACCENT, on))
+        t.isSelected = on > 0.5f
+    }
+
+    /** A picture of the page that is on its way out, while the other one comes in beside it. */
+    private var leaving: ImageView? = null
+    private var slide = 0f
+    private var sliding: TimeAnimator? = null
+
+    /** Starts going to the other tab: its page is made ready just off the screen. */
+    private fun beginSlide() {
+        endSlide()
+        val shot = pictureOf(pages) ?: return
+        leaving = ImageView(act).apply { setImageBitmap(shot); scaleType = ImageView.ScaleType.FIT_XY }.also {
+            addView(it, LayoutParams(pages.width, pages.height).apply { topMargin = pages.top })
+        }
+        pickTab(!workTab)
+        setSlide(0f)
+    }
+
+    private fun setSlide(v: Float) {
+        slide = v
+        val old = leaving ?: return
+        val dir = if (workTab) 1 else -1
+        old.translationX = -dir * v * width
+        pages.translationX = dir * (1f - v) * width
+        markTabs(if (workTab) v else 1f - v)
+    }
+
+    private fun endSlide() {
+        sliding?.cancel(); sliding = null
+        leaving?.let { removeView(it) }
+        leaving = null
+        pages.translationX = 0f
+        markTabs(if (workTab) 1f else 0f)
+    }
+
+    /** Finishes the slide, or takes it back. [speed] is in widths a second, towards the new page. */
+    private fun settleSlide(on: Boolean, speed: Float) {
+        if (leaving == null) return
+        val end = if (on) 1.0 else 0.0
+        val w = 18.0
+        val a = slide - end
+        val b = speed.toDouble().coerceIn(-9.0, 9.0) + w * a
+        val an = TimeAnimator()
+        an.setTimeListener { _, total, _ ->
+            if (sliding !== an) return@setTimeListener
+            val t = total / 1000.0
+            val x = (a + b * t) * exp(-w * t)
+            if (t > 0.8 || (abs(x) < 0.002 && t > 0.05)) { if (!on) pickTab(!workTab); endSlide() } else setSlide((end + x).toFloat().coerceIn(0f, 1f))
+        }
+        sliding?.cancel()
+        sliding = an
+        an.start()
+    }
+
+    /** Where the work tab was left, for when a swipe is taken back. */
+    private var workSpot = JSONObject()
+
+    private fun pickTab(work: Boolean) {
+        if (work == workTab) return
+        if (!workTab) saveSpot() else { shelfPlace.read(); letterPlace.read(); workSpot = JSONObject().also { shelfPlace.save(it, "shelf"); letterPlace.save(it, "app") } }
+        workTab = work
+        holdStill()
+        rebuild()
+        if (work) { shelfPlace.load(workSpot, "shelf"); letterPlace.load(workSpot, "app"); shelfPlace.refilled(); letterPlace.refilled() } else loadPlaces()
+    }
+
+    /** Work was paused, woken, added or removed. */
+    fun workChanged() { signature = ""; rebuild() }
+
+    /** Redraws the notification dots. */
+    fun dotsChanged() {
+        for (l in listOf(shelfList, allList)) for (i in 0 until l.childCount) l.getChildAt(i).let { v ->
+            if (v is ViewGroup) for (j in 0 until v.childCount) v.getChildAt(j).invalidate() else v.invalidate()
+        }
+    }
+
     private fun arrange(list: List<ShelfUi>): List<Row> {
         val out = ArrayList<Row>()
         val left = ArrayList(list)
@@ -244,7 +397,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
             out.add(Row.Shelves(a, b))
         }
         out.add(Row.New)
-        out.add(Row.All)
+        if (!split) out.add(Row.All)
         return out
     }
 
@@ -330,7 +483,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         { id -> if (id.length == 1) AlphaStrip.closest(id[0], letterAt.keys)?.let { letterAt[it] } ?: -1 else all.indexOfFirst { it.key == id } })
 
     fun saveSpot() {
-        if (rows.isEmpty()) return
+        if (rows.isEmpty() || workTab) return
         shelfPlace.read(); letterPlace.read()
         val known = model.shelves.mapTo(HashSet()) { it.id }
         val o = JSONObject().put("page", if (byLetter) SHELVES else basePage).put("open", JSONArray(open.filter { it in known }))
@@ -339,14 +492,21 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         if (s != store.drawerSpot) store.drawerSpot = s
     }
 
+    private fun loadPlaces() {
+        val o = try { JSONObject(store.drawerSpot ?: "{}") } catch (_: Exception) { JSONObject() }
+        shelfPlace.load(o, "shelf"); letterPlace.load(o, "app")
+        shelfPlace.refilled(); letterPlace.refilled()
+    }
+
     private fun loadSpot() {
         val o = try { JSONObject(store.drawerSpot ?: "{}") } catch (_: Exception) { JSONObject() }
         o.optJSONArray("open")?.let { a -> for (i in 0 until a.length()) open.add(a.getString(i)) }
         shelfPlace.load(o, "shelf"); letterPlace.load(o, "app")
         basePage = if (byLetter) ALL else o.optInt("page").coerceIn(SHELVES, ALL)
+        if (split) basePage = SHELVES
         page = basePage
-        shelfList.visibility = if (page == SHELVES) VISIBLE else INVISIBLE
-        allPage.visibility = if (page == ALL) VISIBLE else INVISIBLE
+        shelfList.visibility = if (seen(SHELVES)) VISIBLE else INVISIBLE
+        allPage.visibility = if (seen(ALL)) VISIBLE else INVISIBLE
     }
 
     // ---- pages
@@ -359,13 +519,14 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
     private var byLetter = store.drawerByLetter
 
     private fun showStyle() {
-        toShelves.visibility = if (byLetter) GONE else VISIBLE
-        allTitle.setPadding(act.dpi(if (byLetter) 12 else 0), 0, 0, 0)
+        toShelves.visibility = if (byLetter || wide) GONE else VISIBLE
+        allTitle.setPadding(act.dpi(if (byLetter || wide) 12 else 0), 0, 0, 0)
     }
 
     private fun viewOf(p: Int): View = when (p) { SHELVES -> shelfList; ALL -> allPage; else -> resultList }
 
-    private fun show(to: Int, animate: Boolean = true) {
+    private fun show(where: Int, animate: Boolean = true) {
+        val to = if (split && where == ALL) SHELVES else where
         if (to != RESULTS) basePage = to
         if (to == page) return
         if (to != RESULTS) saveSpot()
@@ -376,7 +537,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         turn?.cancel(); turn = null
         fun rest() {
             for (i in SHELVES..RESULTS) viewOf(i).let { v ->
-                v.visibility = if (i == page) VISIBLE else INVISIBLE
+                v.visibility = if (seen(i)) VISIBLE else INVISIBLE
                 v.alpha = 1f; v.translationY = 0f
                 v.setLayerType(LAYER_TYPE_NONE, null)
             }
@@ -516,8 +677,9 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
             val found = Search.local(store, m, s, u, q)
             if (found.isNotEmpty()) main.post { if (my == token) deliver(q, found) }
             val people = if (Search.canReadContacts(act)) Search.contacts(act, q) else emptyList()
-            val whole = (found + people).ifEmpty { listOf(Hit.Nothing(q.trim())) }
-            if (people.isNotEmpty() || found.isEmpty()) main.post { if (my == token) deliver(q, whole) }
+            val ask = host.assistant()?.let { listOf(Hit.Ask(q.trim(), it)) } ?: emptyList()
+            val whole = (found + people).ifEmpty { listOf(Hit.Nothing(q.trim())) } + ask
+            main.post { if (my == token) deliver(q, whole) }
         }
     }
 
@@ -540,7 +702,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         // Enter may arrive before the last letter was searched for.
         val top = if (hitsFor == q) hits.firstOrNull() else Search.local(store, model, searchable(), usage, q).firstOrNull()
             ?: (if (Search.canReadContacts(act)) Search.contacts(act, q).firstOrNull() else null)
-        pick(top ?: return)
+        pick(if (top is Hit.Nothing) hits.firstOrNull { it is Hit.Ask } ?: return else top ?: return)
     }
 
     private fun pick(h: Hit) {
@@ -635,6 +797,9 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         field.reset()
         show(basePage, false)
         focus = null
+        endSlide()
+        workSpot = JSONObject()
+        if (workTab) pickTab(false)
         host.onDrawerClosed()
         if (stale) rebuild()
         refresh()
@@ -647,6 +812,9 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
     private fun holdStill() { shelfList.stopScroll(); allList.stopScroll() }
 
     fun open() { settle(true, 0f) }
+
+    /** Opens with the keyboard up, ready to type. */
+    fun openSearch() { open(); field.begin() }
 
     /** Back clears a search first, then closes the drawer. */
     fun back() {
@@ -668,13 +836,15 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
     private var downY = 0f
     private var fromTop = false
     private var pulling = false
+    private var canSlide = false
+    private var slideFrom = 0f
     private var pullStart = 0f
     private var tracker: VelocityTracker? = null
     private val slop = ViewConfiguration.get(act).scaledTouchSlop
 
     private fun atTop(y: Float): Boolean {
         if (y < sheet.translationY + header.bottom) return true
-        val l = when (page) { SHELVES -> shelfList; ALL -> allList; else -> resultList }
+        val l = if (split && downX > width / 2f) allList else when (page) { SHELVES -> shelfList; ALL -> allList; else -> resultList }
         return !l.canScrollVertically(-1)
     }
 
@@ -686,11 +856,20 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
                 downX = ev.x; downY = ev.y
                 pulling = false
                 fromTop = atTop(ev.y)
+                // Not from the letters at the side: a finger there runs through the alphabet.
+                canSlide = tabs.visibility == VISIBLE && page != RESULTS && opening && anim == null && sliding == null && leaving == null &&
+                    !(seen(ALL) && ev.x > width - act.dp(44f))
                 if (anim != null && !opening) return false
             }
             MotionEvent.ACTION_MOVE -> {
                 tracker?.addMovement(ev)
                 val dy = ev.y - downY
+                val dx = ev.x - downX
+                // Left goes to work, right goes back to personal.
+                if (canSlide && abs(dx) > slop * 1.5f && abs(dx) > abs(dy) * 1.3f && (dx < 0) == !workTab) {
+                    beginSlide()
+                    if (leaving != null) { slideFrom = ev.x; field.hideKeyboard(); return true }
+                }
                 if (fromTop && dy > slop && dy > abs(ev.x - downX) * 1.2f) { beginPull(ev.y); return true }
             }
         }
@@ -707,6 +886,18 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         tracker?.addMovement(ev)
+        if (leaving != null && sliding == null) {
+            val dir = if (workTab) -1 else 1
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> setSlide((dir * (ev.x - slideFrom) / max(1, width)).coerceIn(0f, 1f))
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    tracker?.computeCurrentVelocity(1000)
+                    val v = dir * (tracker?.xVelocity ?: 0f)
+                    settleSlide(ev.actionMasked == MotionEvent.ACTION_UP && (if (abs(v) > act.dp(300f)) v > 0 else slide > 0.4f), v / max(1, width))
+                }
+            }
+            return true
+        }
         when (ev.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
                 if (!pulling && fromTop && ev.y - downY > slop) beginPull(ev.y)
@@ -757,11 +948,14 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
             LayoutParams(act.dpi(20), act.dpi(20), Gravity.CENTER_VERTICAL or Gravity.START).apply { marginStart = act.dpi(16) })
         pill.addView(field, LayoutParams(-1, -1))
         pill.addView(clear, LayoutParams(act.dpi(44), act.dpi(44), Gravity.CENTER_VERTICAL or Gravity.END))
-        val bar = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL }
         bar.addView(pill, LinearLayout.LayoutParams(0, act.dpi(50), 1f))
         bar.addView(gear, LinearLayout.LayoutParams(act.dpi(50), act.dpi(50)).apply { marginStart = act.dpi(10) })
         header.addView(workLabel, LinearLayout.LayoutParams(-2, -2))
         header.addView(bar, LinearLayout.LayoutParams(-1, -2).apply { marginStart = act.dpi(14); marginEnd = act.dpi(14) })
+        for (t in tabNames) tabs.addView(t, LinearLayout.LayoutParams(-2, act.dpi(36)).apply { marginEnd = act.dpi(4) })
+        tabs.addView(View(act), LinearLayout.LayoutParams(0, 1, 1f))
+        tabs.addView(pauseWork, LinearLayout.LayoutParams(-2, act.dpi(36)))
+        header.addView(tabs, LinearLayout.LayoutParams(-1, -2).apply { setMargins(act.dpi(14), act.dpi(10), act.dpi(14), 0) })
         sheet.addView(header, LinearLayout.LayoutParams(-1, -2))
         sheet.addView(pages, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = act.dpi(10) })
 

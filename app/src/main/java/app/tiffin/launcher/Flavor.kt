@@ -31,9 +31,9 @@ object Flavor {
     fun place(store: Store): Place? = store.city
     fun weatherSearch(store: Store) =
         if (locationWorks(store.ctx)) "weather" else store.city?.name?.let { "weather $it" } ?: "weather"
-    fun ratesSearch(store: Store) = lineCurrencies(store).firstOrNull()?.let { "usd to ${it.lowercase()}" } ?: "usd exchange rate"
-    /** Everything is shown against the dollar, so the dollar itself is left out of the line. */
-    fun lineCurrencies(store: Store) = store.currencies.filter { it != "USD" }
+    fun ratesSearch(store: Store) = store.baseCurrency.lowercase().let { b -> lineCurrencies(store).firstOrNull()?.let { "$b to ${it.lowercase()}" } ?: "$b exchange rate" }
+    /** Everything is shown against the base currency, so that one is left out of the line. */
+    fun lineCurrencies(store: Store) = store.currencies.filter { it != store.baseCurrency }
 
     fun resumed(act: HomeActivity) {
         if (!act.store.setupDone) act.startActivity(Intent(act, SetupActivity::class.java))
@@ -57,7 +57,10 @@ object Flavor {
         val store = act.store
         fun go(c: Class<*>) = act.startActivity(Intent(act, c))
         act.card(col, "Quick action") {
-            link("Quick action tile", if (store.qaHidden) "Hidden" else if (store.qaTarget == null) "Empty" else QuickAction.label(store)) { go(QuickActionActivity::class.java) }
+            link("Quick action tile", if (store.qaHidden) "Hidden" else QuickAction.label(store)) { go(QuickActionActivity::class.java) }
+        }
+        act.card(col, "Ask AI page") {
+            toggle("AI papers and news", "From Hugging Face and Hacker News, when you open the page", store.aiReading) { store.aiReading = it }
         }
         act.card(col, "You") {
             link("Name in the greeting", store.userName.ifEmpty { "None" }, false) { nameDialog(act) }
@@ -65,6 +68,8 @@ object Flavor {
         }
         act.card(col, "Tiffin") {
             link("Permissions", "${Ask.entries.count { it.on(act) }} of ${Ask.entries.size} on") { go(PermissionsActivity::class.java) }
+            link("Sync with Google Drive", "Carry your layout over to other phones") { go(SyncActivity::class.java) }
+            link("Backup", "Save or restore your layout and settings") { go(BackupActivity::class.java) }
             link("About", "Version ${versionOf(act)}") { go(AboutActivity::class.java) }
         }
     }
@@ -140,10 +145,10 @@ var Store.qaLabel: String
 var Store.qaIcon: String
     get() = sp.getString("qaIcon", "") ?: ""
     set(v) = sp.edit().putString("qaIcon", v).apply()
-/** "http…" = a web link; "app:<key>" = an app; "sc:<package>/<id>@<user>" = an app's shortcut; null = not set. */
+/** "http…" = a web link; "app:<key>" = an app; "sc:<package>/<id>@<user>" = an app's shortcut; "do:<name>" = something Tiffin does itself. */
 var Store.qaTarget: String?
-    get() = sp.getString("qaTarget", null)
+    get() = sp.getString("qaTarget", "do:ai")
     set(v) = sp.edit().putString("qaTarget", v).apply()
 var Store.qaName: String
-    get() = sp.getString("qaName", "") ?: ""
+    get() = sp.getString("qaName", "Ask AI") ?: ""
     set(v) = sp.edit().putString("qaName", v).apply()

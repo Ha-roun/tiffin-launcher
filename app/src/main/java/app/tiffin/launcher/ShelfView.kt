@@ -31,12 +31,12 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /** The drawer settings that change how shelves and cells are drawn. */
-class DrawerStyle(ctx: Context, store: Store, val pal: Pal) {
+class DrawerStyle(ctx: Context, store: Store, val pal: Pal, /** The drawer has two halves: the shelves and all apps. */ split: Boolean = false, wide: Boolean = split) {
     val shelfCols = store.shelfCols
     val shelfRows = store.shelfRows
     /** Columns on a half-width shelf: as many as fit without making a tap target narrower than 48dp. */
     val halfCols = run {
-        val inner = (ctx.resources.displayMetrics.widthPixels - 2 * ctx.dpi(ShelfRow.SIDE) - ctx.dpi(ShelfRow.GAP)) / 2 - 2 * ctx.dp(ShelfView.HALF_PAD)
+        val inner = (ctx.resources.displayMetrics.widthPixels / (if (split) 2 else 1) - 2 * ctx.dpi(ShelfRow.SIDE) - ctx.dpi(ShelfRow.GAP)) / 2 - 2 * ctx.dp(ShelfView.HALF_PAD)
         (inner / ctx.dp(ShelfView.TAP)).toInt().coerceIn(1, shelfCols)
     }
     /** A small shelf only sits next to another one when it has no more apps than this, so all its icons show. */
@@ -44,7 +44,7 @@ class DrawerStyle(ctx: Context, store: Store, val pal: Pal) {
     val icons = store.iconSize
     val labels = store.drawerLabels
     val themed = store.themed
-    val cols = store.drawerCols
+    val cols = if (wide && !split) store.drawerCols * 2 else store.drawerCols
     fun same(o: DrawerStyle) = shelfCols == o.shelfCols && shelfRows == o.shelfRows && halfCols == o.halfCols && icons == o.icons && labels == o.labels && themed == o.themed && cols == o.cols
 }
 
@@ -55,7 +55,10 @@ object Fresh {
     @Volatile private var keys: Set<String> = emptySet()
     fun load() {
         val since = System.currentTimeMillis() - DAYS
-        keys = AppRepo.apps.filter { try { it.info.firstInstallTime > since } catch (_: Exception) { false } }.mapTo(HashSet()) { it.key }
+        val apps = AppRepo.apps
+        val new = apps.filter { try { it.info.firstInstallTime > since } catch (_: Exception) { false } }.mapTo(HashSet()) { it.key }
+        // On a phone that was just set up nearly everything is new, and a dot on every icon says nothing.
+        keys = if (new.size > apps.size / 5) emptySet() else new
     }
     fun has(e: AppEntry) = e.key in keys
     fun signature() = keys.hashCode()
@@ -257,7 +260,8 @@ class ShelfView(ctx: Context, private val look: Look, private val cb: Callbacks)
             val b = cell.bmp ?: iconOf(this, cell.e, st) { cell.bmp = it; invalidate() }.also { cell.bmp = it }
             icon.alpha = (255 * a).toInt()
             if (b != null) { dst.set(cx - half, cy - half, cx + half, cy + half); c.drawBitmap(b, null, dst, icon) }
-            if (cell.fresh) { dot.alpha = icon.alpha; c.drawCircle(cx + iconPx * 0.42f, cy - iconPx * 0.42f, context.dp(if (wide) 4f else 3f), dot) }
+            val waiting = Badges.has(cell.e)
+            if (waiting || cell.fresh) { dot.color = if (waiting) Badges.COLOR else Fresh.DOT; dot.alpha = icon.alpha; c.drawCircle(cx + iconPx * 0.42f, cy - iconPx * 0.42f, context.dp(if (wide) 4f else 3f), dot) }
             if (st.labels) {
                 labelPaint.alpha = (0xE0 * a).toInt()
                 c.drawText(cell.label, cx, top + iconPx + context.dp(if (wide) 5f else 4f) - labelPaint.ascent(), labelPaint)
@@ -466,7 +470,8 @@ class AppCell(ctx: Context, look: Look) : View(ctx) {
         val cy = context.dp(6f) + iconPx / 2f
         val half = iconPx / 2f
         bmp?.let { dst.set(cx - half, cy - half, cx + half, cy + half); c.drawBitmap(it, null, dst, icon) }
-        if (fresh) c.drawCircle(cx + iconPx * 0.42f, cy - iconPx * 0.42f, context.dp(4f), dot)
+        val waiting = entry?.let { Badges.has(it) } == true
+        if (waiting || fresh) { dot.color = if (waiting) Badges.COLOR else Fresh.DOT; c.drawCircle(cx + iconPx * 0.42f, cy - iconPx * 0.42f, context.dp(4f), dot) }
         if (label.isNotEmpty()) c.drawText(label, cx, cy + half + context.dp(6f) - paint.ascent(), paint)
     }
 

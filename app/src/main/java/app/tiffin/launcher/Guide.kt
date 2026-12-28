@@ -123,6 +123,16 @@ enum class Ask(val glyph: String, val short: String, val title: String, val why:
             "list" to "On the next screen, open Tiffin (it may be under Installed apps) and switch it on.",
         ),
         "Open Accessibility",
+    ),
+    BADGES(
+        "chat", "Notification dots", "See which apps want your attention",
+        "With notification access, Tiffin puts a small orange dot on apps that have a notification waiting.",
+        listOf(
+            "check" to "Tiffin only looks at which app a notification is from. It never reads or keeps the text. On an unfolded phone, the same access shows what is playing.",
+            "home" to "It stays on this phone.",
+            "list" to "Without it, everything else works the same.",
+        ),
+        "Open notification access",
     );
 
     fun on(ctx: Context): Boolean = when (this) {
@@ -131,15 +141,19 @@ enum class Ask(val glyph: String, val short: String, val title: String, val why:
         CONTACTS -> granted(ctx, Manifest.permission.READ_CONTACTS)
         SLEEP -> SleepService.instance != null ||
             Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)?.contains(ctx.packageName + "/") == true
+        BADGES -> ctx.packageName in androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(ctx)
     }
 
     /** Both of these are switched on in Android's settings, which can refuse apps that didn't come from a store. */
-    val inSettings get() = this == USAGE || this == SLEEP
+    val inSettings get() = this == USAGE || this == SLEEP || this == BADGES
 
     fun request(act: Activity) {
         when (this) {
             USAGE -> open(act, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS, Uri.parse("package:${act.packageName}")), Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
             SLEEP -> open(act, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            BADGES -> open(act, Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+                .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, android.content.ComponentName(act, BadgeService::class.java).flattenToString()),
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
             LOCATION -> ask(act, Manifest.permission.ACCESS_COARSE_LOCATION)
             CONTACTS -> ask(act, Manifest.permission.READ_CONTACTS)
         }

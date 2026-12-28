@@ -39,15 +39,35 @@ class SettingsActivity : PageActivity() {
 
     private fun main(col: LinearLayout) {
         card(col, "Home screen tiles") {
-            stepper("Big tiles", "Your most used apps", store.bigCount, 0..4) { store.bigCount = it }
-            stepper("Medium tiles", "The next most used", store.medCount, 0..9) { store.medCount = it }
+            choice("Layout", listOf("By use", "My own"), if (store.arranged) 1 else 0) { i ->
+                if (i == 1 && !store.arranged) { store.homeItems().forEach { if (it.page == 0) { it.col = -1; it.row = -1 } }; store.qaCell = intArrayOf(-1, -1, 0) }
+                store.arranged = i == 1
+                store.save(); build()
+            }
+            if (store.arranged) row("Drag to arrange", "Hold a tile on the home screen and move it. Hold it still for its menu, and pull its sides to resize it")
+            else {
+                stepper("Big tiles", "Your most used apps", store.bigCount, 0..4) { store.bigCount = it }
+                stepper("Medium tiles", "The next most used", store.medCount, 0..9) { store.medCount = it }
+            }
             toggle("Themed icons", "One colour glyphs that match your wallpaper", store.themed) { store.themed = it; store.touchDrawer() }
+        }
+        if (Fold.canFold(this)) card(col, "Unfolded") {
+            toggle("Two pages side by side", "The clock and a board on the left, your tiles on the right", store.foldTwo) { store.foldTwo = it; build() }
+            if (store.foldTwo) {
+                toggle("Clock stand", "Turned sideways and half open on a table, the clock fills the upper half", store.foldStand) { store.foldStand = it }
+                for ((k, name, sub) in listOf(Triple("media", "Now playing", "Needs notification access"), Triple("hours", "Weather for the next hours", null), Triple("recent", "Where you left off", "Needs usage access"), Triple("pairs", "Side by side", "Pairs of apps that open together")))
+                    toggle(name, sub, k in store.foldCards) { on -> store.foldCards = if (on) store.foldCards + k else store.foldCards - k }
+            }
+            if (Fold.hidesDock(this@SettingsActivity)) toggle("Show the phone's dock", "Under Tiffin's own dock, and in your apps", store.foldDock) { store.foldDock = it }
+            toggle("Turn with the phone", "Only while it is unfolded and auto-rotate is on", store.foldTurn) { store.foldTurn = it }
         }
         card(col, "Weather") {
             toggle("Unhealthy for sensitive groups", "Show air quality under the weather from 101. When this is off, it shows from 151", store.aqiSensitive) { store.aqiSensitive = it; build() }
             airPreview()
         }
         card(col, "More") {
+            link("Search bar", "Its place, look, buttons and what a tap opens") { startActivity(Intent(this@SettingsActivity, SearchBarActivity::class.java)) }
+            link("Base currency", store.baseCurrency + ", " + Money.name(store.baseCurrency)) { pickBase() }
             link("Currencies", store.currencies.joinToString(", ").ifEmpty { "None" }) { open(CURRENCIES) }
             link("App drawer", "Shelves, layout, work hours and hidden apps") { open(DRAWER) }
         }
@@ -62,6 +82,7 @@ class SettingsActivity : PageActivity() {
             choice("Drawer style", listOf("Shelves", "Alphabetical"), if (shelves) 0 else 1) { changed { store.drawerByLetter = it == 1 }; build() }
         }
         if (shelves) card(col, "Shelves") {
+            choice("Apps on a shelf come in order of", listOf("Most opened", "Most time", "A to Z"), store.shelfSort) { changed { store.shelfSort = it } }
             choice("Rows when folded", listOf("One", "Two"), store.shelfRows - 1) { changed { store.shelfRows = it + 1 } }
             val off = ShelfModel(store).shelves.count { it.hidden }
             link("Hidden shelves", if (off == 0) "None" else "$off hidden") { open(SHELVES) }
@@ -109,6 +130,15 @@ class SettingsActivity : PageActivity() {
         }
     }
 
+    private fun pickBase() {
+        val every = Money.codes(store).ifEmpty { (store.currencies + store.baseCurrency + "USD" + localCurrency(this)).distinct() }
+        // The ones already in use come first.
+        val first = (listOf(store.baseCurrency, localCurrency(this)) + store.currencies).distinct().filter { it in every }
+        showPicker(this, pal, "Base currency", (first + every.filter { it !in first }).map { PickRow(it, Money.name(it), it) }, false, setOf(store.baseCurrency)) { k ->
+            k.firstOrNull()?.let { store.baseCurrency = it; body.removeAllViews(); build() }
+        }
+    }
+
     // ---- currencies
 
     private val chosen = ArrayList<String>()
@@ -127,6 +157,9 @@ class SettingsActivity : PageActivity() {
         box.addView(find, FrameLayout.LayoutParams(-1, -1))
         box.addView(ImageView(this).apply { setImageResource(R.drawable.ic_search); setColorFilter(look.sub, PorterDuff.Mode.SRC_IN) },
             FrameLayout.LayoutParams(dpi(20), dpi(20), Gravity.CENTER_VERTICAL).apply { marginStart = dpi(16) })
+        val base = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        card(base, null) { link("Base currency", store.baseCurrency + ", " + Money.name(store.baseCurrency)) { pickBase() } }
+        col.addView(base, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dpi(14), 0, dpi(14), 0) })
         col.addView(box, LinearLayout.LayoutParams(-1, dpi(48)).apply { setMargins(dpi(14), dpi(4), dpi(14), dpi(10)) })
         val rv = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@SettingsActivity)
