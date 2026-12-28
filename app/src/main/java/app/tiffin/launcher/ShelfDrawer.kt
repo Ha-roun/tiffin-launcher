@@ -43,6 +43,8 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         fun onDrawerSettings()
         fun onSearchTapped()
         fun onHit(h: Hit)
+        /** The assistant a search can be handed to, or null when there is none. */
+        fun assistant(): String?
         fun onPauseWork(on: Boolean)
         fun onDrawerProgress(p: Float)
         fun onDrawerOpened()
@@ -86,7 +88,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         visibility = GONE
     }
     private val pill = FrameLayout(act).apply { background = GlassDrawable(look, act.dp(25f)) }
-    private val field = SearchField(act, pal, "Search apps, contacts, maths, money").apply {
+    private val field = SearchField(act, pal, "Search, calculate or ask AI").apply {
         background = null
         setTextColor(look.text); setHintTextColor(withAlpha(look.text, 0x99))
         highlightColor = 0x558FC2FF
@@ -575,8 +577,9 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
             val found = Search.local(store, m, s, u, q)
             if (found.isNotEmpty()) main.post { if (my == token) deliver(q, found) }
             val people = if (Search.canReadContacts(act)) Search.contacts(act, q) else emptyList()
-            val whole = (found + people).ifEmpty { listOf(Hit.Nothing(q.trim())) }
-            if (people.isNotEmpty() || found.isEmpty()) main.post { if (my == token) deliver(q, whole) }
+            val ask = host.assistant()?.let { listOf(Hit.Ask(q.trim(), it)) } ?: emptyList()
+            val whole = (found + people).ifEmpty { listOf(Hit.Nothing(q.trim())) } + ask
+            main.post { if (my == token) deliver(q, whole) }
         }
     }
 
@@ -599,7 +602,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         // Enter may arrive before the last letter was searched for.
         val top = if (hitsFor == q) hits.firstOrNull() else Search.local(store, model, searchable(), usage, q).firstOrNull()
             ?: (if (Search.canReadContacts(act)) Search.contacts(act, q).firstOrNull() else null)
-        pick(top ?: return)
+        pick(if (top is Hit.Nothing) hits.firstOrNull { it is Hit.Ask } ?: return else top ?: return)
     }
 
     private fun pick(h: Hit) {

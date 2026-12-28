@@ -59,6 +59,9 @@ object Flavor {
         act.card(col, "Quick action") {
             link("Quick action tile", if (store.qaHidden) "Hidden" else if (store.qaTarget == null) "Empty" else QuickAction.label(store)) { go(QuickActionActivity::class.java) }
         }
+        act.card(col, "Ask AI page") {
+            toggle("AI papers and news", "From Hugging Face and Hacker News, when you open the page", store.aiReading) { store.aiReading = it }
+        }
         act.card(col, "You") {
             link("Name in the greeting", store.userName.ifEmpty { "None" }, false) { nameDialog(act) }
             link("City for weather", if (locationWorks(act)) "Your location" else store.city?.name?.substringBefore(',') ?: "Not set") { go(CityActivity::class.java) }

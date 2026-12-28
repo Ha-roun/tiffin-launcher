@@ -19,6 +19,8 @@ sealed class Hit {
     class ShelfHit(val ui: ShelfUi) : Hit()
     class Person(val name: String, val uri: Uri, val photo: Uri?) : Hit()
     class Nothing(val query: String) : Hit()
+    /** Hand the words over to the user's AI assistant. */
+    class Ask(val query: String, val name: String) : Hit()
     /** Hand the search over to Google or the Play Store. */
     class Web(val query: String, val play: Boolean) : Hit()
 }

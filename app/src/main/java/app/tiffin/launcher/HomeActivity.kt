@@ -125,6 +125,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         const val REQ_PERM = 13
         const val REQ_WALL = 14
         const val REQ_CONTACTS = 15
+        const val REQ_SPEAK = 16
         const val GSA = "com.google.android.googlequicksearchbox"
         const val LENS = "com.google.ar.lens"
         const val CHROME = "com.android.chrome"
@@ -158,6 +159,9 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     private lateinit var searchHint: TextView
     private lateinit var micIcon: ImageView
     private lateinit var lensIcon: ImageView
+    private lateinit var askIcon: ImageView
+    private lateinit var curtain: FeedCurtain
+    private lateinit var ai: AiPanel
     private lateinit var centre: CentreTile
     private lateinit var awm: AppWidgetManager
     private lateinit var host: LauncherWidgetHost
@@ -247,7 +251,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         }, RECEIVER_EXPORTED)
         if (late) worker.execute {
             AppRepo.load(applicationContext)
-            ui.post { if (!isDestroyed) { if (dropUninstalled()) populate(false); drawer.refresh() } }
+            ui.post { if (!isDestroyed) { if (dropUninstalled()) populate(false); drawer.refresh(); if (ai.isOpen) ai.showApps() } }
         } else drawer.refresh()
     }
 
@@ -342,6 +346,9 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         super.onResume()
         resumed = true
         keepDrawer = false
+        assistantName = null
+        // Back from Discover: the page it opened on slides away again.
+        if (curtain.isOpen) root.post { curtain.settle(false, 0f) }
         App.onReset = { ui.post { if (resumed) rebuildForChange() } }
         computeWallpaperColors()
         if (look.light != lightWallpaper) applyLook()
@@ -402,6 +409,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_HOME)) {
             dismissMenu()
             if (drawer.isOpen) drawer.close(true)
+            if (ai.isOpen) { ai.hideKeyboard(); ai.settle(false, 0f) }
         }
     }
 
@@ -421,7 +429,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     }
 
     private fun handleBack() {
-        if (menuCard != null) dismissMenu() else drawer.back()
+        if (menuCard != null) dismissMenu() else if (ai.isOpen) { ai.hideKeyboard(); ai.settle(false, 0f) } else drawer.back()
     }
 
     private fun rebuildForChange() { if (store.version != builtVersion) populate(true) }
@@ -441,7 +449,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     private fun applyBars() {
         // the drawer is dark glass in every theme, so its status bar icons are always light
-        val light = lightWallpaper && !drawer.isOpen
+        val light = if (curtain.isOpen) !isNight else lightWallpaper && !drawer.isOpen && !ai.isOpen
         val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         window.insetsController?.setSystemBarsAppearance(if (light) mask else 0, mask)
     }
@@ -472,6 +480,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         searchIcon.setColorFilter(look.sub)
         micIcon.setColorFilter(look.text)
         lensIcon.setColorFilter(look.text)
+        askIcon.setImageDrawable(Glyph("spark", look.text))
         searchHint.setTextColor(look.sub)
         dock.background = GlassDrawable(look, dp(32f))
         centre.applyLook(look)
@@ -561,9 +570,15 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             contentDescription = "Google Lens"
             setOnClickListener { openLens() }
         }
+        askIcon = ImageView(this).apply {
+            setPadding(dpi(10), dpi(10), dpi(10), dpi(10))
+            contentDescription = "Ask AI"
+            setOnClickListener { openAi() }
+        }
         refreshLens()
         searchPill.addView(searchIcon, LinearLayout.LayoutParams(dpi(20), dpi(20)).apply { leftMargin = dpi(18); rightMargin = dpi(10) })
         searchPill.addView(searchHint, LinearLayout.LayoutParams(0, -2, 1f))
+        searchPill.addView(askIcon, LinearLayout.LayoutParams(dpi(42), dpi(42)))
         searchPill.addView(lensIcon, LinearLayout.LayoutParams(dpi(42), dpi(42)))
         searchPill.addView(micIcon, LinearLayout.LayoutParams(dpi(42), dpi(42)).apply { rightMargin = dpi(6) })
         content.addView(searchPill, LinearLayout.LayoutParams(-1, dpi(46)).apply { setMargins(dpi(56), dpi(4), dpi(56), 0) })
@@ -581,6 +596,14 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         // --- drawer & overlay
         drawer = ShelfDrawer(this, store, this)
         root.addView(drawer, FrameLayout.LayoutParams(-1, -1))
+        curtain = FeedCurtain(this)
+        curtain.onProgress = { p -> besideHome(p, 1) }
+        curtain.onRest = { open -> applyBars(); if (open && !feed.openDiscoverApp()) { toast("Google app not found"); curtain.settle(false, 0f) } }
+        root.addView(curtain, FrameLayout.LayoutParams(-1, -1))
+        ai = AiPanel(this)
+        ai.onProgress = { p -> besideHome(p, -1) }
+        ai.onRest = { applyBars() }
+        root.addView(ai, FrameLayout.LayoutParams(-1, -1))
         overlay = FrameLayout(this)
         root.addView(overlay, FrameLayout.LayoutParams(-1, -1))
 
@@ -590,6 +613,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             sysTop = bars.top; sysBottom = bars.bottom
             content.setPadding(0, bars.top, 0, bars.bottom)
             drawer.setInsets(bars.top, bars.bottom, ime.bottom)
+            ai.setInsets(bars.top, bars.bottom, ime.bottom)
             ins
         }
         drawer.setPalette(pal)
@@ -966,7 +990,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     // ------------------------------------------------------------------ HomeRoot.Listener
 
     override fun onTouchStart() = drawer.finishClosing()
-    override fun gesturesEnabled() = menuCard == null && !drawer.isOpen
+    override fun gesturesEnabled() = menuCard == null && !drawer.isOpen && !curtain.isOpen && !ai.isOpen
     override fun onSwipeUpStart() { drawer.dragFromHome(0f) }
     override fun onSwipeUpMove(dy: Float) { drawer.dragFromHome(dy) }
     override fun onSwipeUpEnd(dy: Float, vy: Float) {
@@ -975,13 +999,70 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         drawer.settle(open, -vy)
     }
     override fun onSwipeDown() { expandNotifications() }
-    override fun onSwipeRight() {
-        val now = android.os.SystemClock.uptimeMillis()
-        if (now - lastDiscover < 900) return
-        lastDiscover = now
-        if (!feed.openDiscoverApp()) toast("Google app not found")
+
+    // ---- the pages beside the home screen: Discover on the left, the AI page on the right
+
+    private var side: SidePanel? = null
+
+    override fun onSideStart(right: Boolean): Boolean {
+        side = if (right) curtain.also { it.night = isNight } else ai.also { it.refresh() }
+        return true
     }
-    private var lastDiscover = 0L
+    override fun onSideMove(dx: Float) { side?.let { it.drag((if (it === curtain) dx else -dx) / max(1, root.width)) } }
+    override fun onSideEnd(dx: Float, vx: Float) { side?.release(vx); side = null }
+
+    /** The home screen makes room for the page coming in: it moves along, slower, and fades. */
+    private fun besideHome(p: Float, dir: Int) {
+        val layer = if (p > 0f && p < 1f) View.LAYER_TYPE_HARDWARE else View.LAYER_TYPE_NONE
+        if (content.layerType != layer) content.setLayerType(layer, null)
+        content.translationX = dir * p * content.width * 0.28f
+        content.alpha = 1f - p
+        val vis = if (p >= 1f) View.INVISIBLE else View.VISIBLE
+        if (content.visibility != vis) content.visibility = vis
+    }
+
+    val shelfModel get() = drawer.model
+
+    fun openAi() { ai.refresh(); ai.settle(true, 0f) }
+
+    fun speakPrompt() {
+        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_PROMPT, "Say your prompt")
+        try { startActivityForResult(i, REQ_SPEAK) } catch (_: Exception) { toast("Voice typing isn't available") }
+    }
+
+    /** Makes a saved prompt, or changes [old]. */
+    fun savePrompt(words: String, old: SavedPrompt?, done: () -> Unit) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dpi(24), dpi(8), dpi(24), 0) }
+        val name = EditText(this).apply { setSingleLine(true); hint = "Name"; setText(old?.title ?: ""); inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES }
+        val body = EditText(this).apply {
+            hint = "Prompt. {clipboard} is swapped for what you copied"; setText(old?.text ?: words); minLines = 3; maxLines = 8; gravity = Gravity.TOP
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+        box.addView(name, LinearLayout.LayoutParams(-1, -2)); box.addView(body, LinearLayout.LayoutParams(-1, -2))
+        MaterialAlertDialogBuilder(this).setTitle(if (old == null) "Save a prompt" else "Edit prompt").setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val t = body.text.toString().trim()
+                if (t.isEmpty()) return@setPositiveButton
+                val p = SavedPrompt(name.text.toString().trim().ifEmpty { t.lineSequence().first().take(40) }, t)
+                val list = store.prompts
+                store.prompts = if (old == null) listOf(p) + list else list.map { if (it.title == old.title && it.text == old.text) p else it }
+                done()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    fun promptMenu(p: SavedPrompt, v: View, done: () -> Unit) {
+        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        fun rest() = store.prompts.filter { it.title != p.title || it.text != p.text }
+        showMenu(AppRepo.rectOf(v), listOf(
+            MenuEntry("Edit") { savePrompt("", p, done) },
+            MenuEntry("Move to top") { store.prompts = listOf(p) + rest(); done() },
+            MenuEntry("Delete") { store.prompts = rest(); done() }
+        ), p.title)
+    }
+
+    private var assistantName: String? = null
+    override fun assistant(): String? = (assistantName ?: (Assistants.chosen(this, store, drawer.model)?.label ?: "").also { assistantName = it }).ifEmpty { null }
 
     override fun onPauseWork(on: Boolean) { if (!Profiles.pause(this, on)) toast("Android didn't allow that") }
 
@@ -1346,6 +1427,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
                     ?.setPrimaryClip(android.content.ClipData.newPlainText("Answer", h.copy))
                 toast("Copied")
             }
+            is Hit.Ask -> Assistants.chosen(this, store, drawer.model)?.let { Assistants.send(this, it, h.query) }
             is Hit.App -> { store.bumpLaunch(h.e.useKey); AppRepo.launch(this, h.e, null) }
             is Hit.Person -> launchFirst(Intent(Intent.ACTION_VIEW, h.uri))
             is Hit.Web -> {
@@ -1384,7 +1466,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     private fun showMenu(anchor: Rect, entries: List<MenuEntry>, title: String? = null) {
         dismissMenu()
         // over the drawer the menu is always dark glass, whatever the wallpaper
-        val look = if (drawer.isOpen) Look(false) else this.look
+        val look = if (drawer.isOpen || ai.isOpen) Look(false) else this.look
         val rl = IntArray(2); root.getLocationOnScreen(rl)
         val scrim = View(this).apply { isClickable = true; setOnClickListener { dismissMenu() } }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dpi(8), 0, dpi(8)) }
@@ -1650,6 +1732,10 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SPEAK) {
+            data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { ai.put(it, true) }
+            return
+        }
         if (requestCode == REQ_WALL) {
             val uri = data?.data
             if (resultCode == RESULT_OK && uri != null) {
