@@ -19,13 +19,13 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
-/** The wide tile in the middle of the home screen: one thing of the owner's choice, one tap away. */
+/** The wide tile on the home screen: a tap does one thing of the owner's choice, holding it lists some more. */
 class CentreTile(private val act: HomeActivity, look: Look) {
     private val store = act.store
     val shown get() = !store.qaHidden
     val view = TileView(act, look).apply {
         setOnClickListener { open(it) }
-        setOnLongClickListener { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); edit(); true }
+        setOnLongClickListener { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); act.quickMenu(this); true }
     }
     private var look = look
     private var drawn: String? = null
@@ -44,12 +44,12 @@ class CentreTile(private val act: HomeActivity, look: Look) {
 
     fun applyLook(look: Look) { this.look = look; view.applyLook(look); refresh() }
 
-    private fun edit() = act.startActivity(Intent(act, QuickActionActivity::class.java))
+    fun edit() = act.startActivity(Intent(act, QuickActionActivity::class.java))
 
-    private fun open(v: View) {
-        val t = store.qaTarget
+    fun open(v: View, t: String? = store.qaTarget) {
         when {
             t == null -> edit()
+            t.startsWith("do:") -> act.quickDo(t)
             t.startsWith("http") -> act.openUrl(t)
             t.startsWith("app:") -> {
                 val e = AppRepo.findByKey(t.removePrefix("app:"))
@@ -75,15 +75,36 @@ class CentreTile(private val act: HomeActivity, look: Look) {
 object QuickAction {
     const val EMPTY = "Add a quick action"
 
+    /** Things Tiffin can do by itself: key, name and icon. */
+    val BUILT_IN = listOf(
+        Triple("do:ai", "Ask AI", "spark"), Triple("do:voice", "Talk to AI", "mic"), Triple("do:lens", "Google Lens", "scan"),
+        Triple("do:torch", "Torch", "light"), Triple("do:timer", "New timer", "clock"), Triple("do:event", "New event", "calendar"),
+        Triple("do:discover", "Discover", "web"),
+    )
+    private fun builtIn(t: String?) = BUILT_IN.firstOrNull { it.first == t }
+
+    /** One line of the list that opens when the tile is held. */
+    class More(val target: String, val name: String)
+    var Store.qaMore: List<More>
+        get() = try {
+            val a = org.json.JSONArray(sp.getString("qaMore", null) ?: throw NoSuchElementException())
+            List(a.length()) { a.getJSONObject(it).let { o -> More(o.getString("t"), o.getString("n")) } }
+        } catch (_: Exception) { BUILT_IN.drop(1).take(5).map { More(it.first, it.second) } }
+        set(v) { sp.edit().putString("qaMore", org.json.JSONArray().also { a -> v.forEach { a.put(org.json.JSONObject().put("t", it.target).put("n", it.name)) } }.toString()).apply() }
+
     fun label(store: Store) = store.qaLabel.trim().ifEmpty { if (store.qaTarget == null) EMPTY else store.qaName.ifEmpty { EMPTY } }
 
     /** Null = the tile draws its plus. */
     fun icon(ctx: Context, pal: Pal, color: Int): Drawable? {
         val store = Store.get(ctx)
-        val t = store.qaTarget
+        return if (store.qaIcon.isNotEmpty()) Glyph(store.qaIcon, color) else iconOf(ctx, pal, color, store.qaTarget)
+    }
+
+    fun iconOf(ctx: Context, pal: Pal, color: Int, t: String?): Drawable? {
+        val store = Store.get(ctx)
         return when {
-            store.qaIcon.isNotEmpty() -> Glyph(store.qaIcon, color)
             t == null -> null
+            t.startsWith("do:") -> Glyph(builtIn(t)?.third ?: "star", color)
             t.startsWith("http") -> Glyph("web", color)
             t.startsWith("app:") -> AppRepo.findByKey(t.removePrefix("app:"))?.let { IconCache.forApp(ctx, it, pal, store.themed) } ?: Glyph("star", color)
             else -> shortcut(ctx, t)?.let { AppRepo.shortcutIcon(ctx, it) } ?: Glyph("star", color)
@@ -118,13 +139,13 @@ object QuickAction {
 
     /** Every shortcut the installed apps offer, in the order of the app names. */
     fun shortcuts(ctx: Context): List<Pair<AppEntry, ShortcutInfo>> = try {
-        val me = AppRepo.serialOfMe(ctx)
+        val la = ctx.getSystemService(LauncherApps::class.java)
         val q = LauncherApps.ShortcutQuery().setQueryFlags(FLAGS)
-        val all = ctx.getSystemService(LauncherApps::class.java).getShortcuts(q, AppRepo.userByKey(ctx, me)) ?: emptyList()
-        val apps = AppRepo.apps.filter { it.serial == me }
-        all.filter { it.isEnabled }.mapNotNull { s -> apps.firstOrNull { it.pkg == s.`package` }?.let { it to s } }
+        val all = la.profiles.flatMap { u -> try { la.getShortcuts(q, u) ?: emptyList() } catch (_: Exception) { emptyList() } }
+        val apps = AppRepo.apps.associateBy { it.pkg to it.user }
+        all.filter { it.isEnabled }.mapNotNull { s -> apps[s.`package` to s.userHandle]?.let { it to s } }
             .sortedWith(compareBy({ it.first.label.lowercase() }, { it.second.rank }))
-            .distinctBy { it.second.`package` to it.second.id }
+            .distinctBy { Triple(it.second.`package`, it.second.id, it.first.serial) }
     } catch (_: Exception) {
         emptyList()
     }
@@ -142,11 +163,23 @@ object QuickAction {
         col.addView(tile, LinearLayout.LayoutParams(act.dpi(176), act.dpi(82)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = act.dpi(10); bottomMargin = act.dpi(16) })
 
         val t = store.qaTarget
-        act.card(col, "Opens") {
-            link("A web link", if (t?.startsWith("http") == true) t else "A page you use every day") { webDialog(act) }
-            link("An app", if (t?.startsWith("app:") == true) store.qaName else "Any app on this phone") { pickApp(act) }
-            link("An app's shortcut", if (t?.startsWith("sc:") == true) store.qaName else "Such as New note or Scan") { pickShortcut(act) }
-            if (t != null) link("Empty the tile", "Clear", false) { store.qaTarget = null; store.qaName = ""; store.qaLabel = ""; store.qaIcon = ""; store.save(); act.build() }
+        val onTile = { target: String, name: String -> set(act, target, name) }
+        act.card(col, "A tap opens") {
+            link("One of Tiffin's own", if (t?.startsWith("do:") == true) store.qaName else "Ask AI, torch, timer and more") { pickBuiltIn(act, onTile) }
+            link("A web link", if (t?.startsWith("http") == true) t else "A page you use every day") { webDialog(act, onTile) }
+            link("An app", if (t?.startsWith("app:") == true) store.qaName else "Any app on this phone") { pickApp(act, onTile) }
+            link("An app's shortcut", if (t?.startsWith("sc:") == true) store.qaName else "Such as New note or Scan") { pickShortcut(act, onTile) }
+        }
+        act.card(col, "Holding it lists") {
+            val more = store.qaMore
+            for (m in more) row(m.name, null, iconOf(act, act.pal, look.text, m.target) ?: Glyph("star", look.text)).addView(act.pill("Remove") { store.qaMore = more.filter { it !== m }; act.build() })
+            if (more.size < 8) link("Add another", "Up to eight") {
+                val add = { target: String, name: String -> store.qaMore = store.qaMore.filter { it.target != target } + More(target, name); act.build() }
+                val kinds = listOf(PickRow("do", "One of Tiffin's own", "Ask AI, torch, timer and more"), PickRow("web", "A web link"), PickRow("app", "An app"), PickRow("sc", "An app's shortcut", "Such as New note or Scan"))
+                showPicker(act, act.pal, "Add a quick action", kinds, false) { k ->
+                    when (k.firstOrNull()) { "do" -> pickBuiltIn(act, add); "web" -> webDialog(act, add); "app" -> pickApp(act, add); "sc" -> pickShortcut(act, add) }
+                }
+            }
         }
         act.card(col, "Label") {
             box.setPadding(act.dpi(14), act.dpi(14), act.dpi(14), act.dpi(4))
@@ -188,7 +221,12 @@ object QuickAction {
         act.build()
     }
 
-    private fun webDialog(act: PageActivity) {
+    private fun pickBuiltIn(act: PageActivity, done: (String, String) -> Unit) {
+        val rows = BUILT_IN.map { PickRow(it.first, it.second, null, Glyph(it.third, act.pal.onSurface)) }
+        showPicker(act, act.pal, "Choose an action", rows, false) { k -> builtIn(k.firstOrNull())?.let { done(it.first, it.second) } }
+    }
+
+    private fun webDialog(act: PageActivity, done: (String, String) -> Unit) {
         val box = FrameLayout(act).apply { setPadding(act.dpi(24), act.dpi(8), act.dpi(24), 0) }
         val input = EditText(act).apply {
             setSingleLine(true); hint = "example.com"
@@ -204,18 +242,18 @@ object QuickAction {
             val url = if (s.contains("://")) s else "https://$s"
             if (!url.startsWith("http") || !Patterns.WEB_URL.matcher(url).matches()) { input.error = "Type a web address, such as example.com"; return@setOnClickListener }
             d.dismiss()
-            set(act, url, Uri.parse(url).host?.removePrefix("www.") ?: url)
+            done(url, Uri.parse(url).host?.removePrefix("www.") ?: url)
         }
     }
 
-    private fun pickApp(act: PageActivity) {
-        val rows = AppRepo.visible(act.store).map { PickRow(it.key, it.label, null, IconCache.forApp(act, it, act.pal, act.store.themed)) }
+    private fun pickApp(act: PageActivity, done: (String, String) -> Unit) {
+        val rows = AppRepo.visible(act.store).map { PickRow(it.key, it.label, if (it.work) "Work profile" else null, IconCache.forApp(act, it, act.pal, act.store.themed)) }
         showPicker(act, act.pal, "Choose an app", rows, false) { keys ->
-            AppRepo.findByKey(keys.firstOrNull() ?: return@showPicker)?.let { set(act, "app:${it.key}", it.label) }
+            AppRepo.findByKey(keys.firstOrNull() ?: return@showPicker)?.let { done("app:${it.key}", it.label) }
         }
     }
 
-    private fun pickShortcut(act: PageActivity) {
+    private fun pickShortcut(act: PageActivity, done: (String, String) -> Unit) {
         if (!isHome(act)) {
             MaterialAlertDialogBuilder(act).setTitle("Make Tiffin your home app first")
                 .setMessage("Android only shows apps' shortcuts to the home app you use. Choose Tiffin on the next screen, then come back here.")
@@ -227,7 +265,7 @@ object QuickAction {
         if (all.isEmpty()) { MaterialAlertDialogBuilder(act).setMessage("None of your apps offers a shortcut yet.").setPositiveButton("OK", null).show(); return }
         val rows = all.map { (e, s) -> PickRow(key(s, e.serial), (s.shortLabel ?: s.longLabel ?: e.label).toString(), e.label, AppRepo.shortcutIcon(act, s) ?: IconCache.forApp(act, e, act.pal, act.store.themed)) }
         showPicker(act, act.pal, "Choose a shortcut", rows, false) { keys ->
-            rows.firstOrNull { it.key == keys.firstOrNull() }?.let { set(act, it.key, it.title) }
+            rows.firstOrNull { it.key == keys.firstOrNull() }?.let { done(it.key, it.title) }
         }
     }
 }

@@ -32,7 +32,9 @@ android {
     }
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // The library for Claude is large, and little of it is used
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
@@ -51,4 +53,6 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.core:core-ktx:1.13.1")
+    // Answers on the AI page, with the user's own Claude API key
+    implementation("com.anthropic:anthropic-java:3.24.0")
 }

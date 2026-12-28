@@ -28,7 +28,7 @@ object Categories {
 
     /** The built-in shelves in the order they start in. */
     val SHELVES = listOf(
-        ShelfModel.MOST to "Most used", WORK to "Work", AI to "AI", MESSAGES to "Messages & calls", SOCIAL to "Social",
+        ShelfModel.MOST to "Most used", WORK to "Productivity", AI to "AI", MESSAGES to "Messages & calls", SOCIAL to "Social",
         MONEY to "Money", SHOPPING to "Shopping & food", TRAVEL to "Travel & maps", FAITH to "Faith", LEARNING to "Learning",
         LANGUAGE to "Language", READING to "Reading & news", HEALTH to "Health", MEDIA to "Media", GAMES to "Games",
         PHONE to "Phone & settings", UTILITIES to "Utilities"

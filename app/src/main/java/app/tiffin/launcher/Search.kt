@@ -19,6 +19,8 @@ sealed class Hit {
     class ShelfHit(val ui: ShelfUi) : Hit()
     class Person(val name: String, val uri: Uri, val photo: Uri?) : Hit()
     class Nothing(val query: String) : Hit()
+    /** Hand the words over to the user's AI assistant. */
+    class Ask(val query: String, val name: String) : Hit()
     /** Hand the search over to Google or the Play Store. */
     class Web(val query: String, val play: Boolean) : Hit()
 }
@@ -218,7 +220,7 @@ object Search {
         apps.filter { !sure || it.second > 1 }
             .sortedWith(compareByDescending<Pair<AppEntry, Int>> { if (it.second in 3..4) 3 else it.second }
                 .thenByDescending { usage.rank(it.first.pkg) }.thenByDescending { it.second }.thenBy { it.first.label.lowercase() })
-            .take(12).forEach { out.add(Hit.App(it.first, model.shelf(model.shelfOf(it.first))?.name ?: "Utilities")) }
+            .take(12).forEach { out.add(Hit.App(it.first, model.shelf(model.shelfOf(it.first))?.name.let { s -> (if (it.first.work) "Work profile, " else "") + (s ?: "Utilities") })) }
         rows.filter { it.second > (if (sure) 1 else 0) }
             .sortedByDescending { it.second }.forEach { out.add(Hit.ShelfHit(it.first)) }
         return out

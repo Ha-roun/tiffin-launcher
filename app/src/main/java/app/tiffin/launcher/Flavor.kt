@@ -57,7 +57,11 @@ object Flavor {
         val store = act.store
         fun go(c: Class<*>) = act.startActivity(Intent(act, c))
         act.card(col, "Quick action") {
-            link("Quick action tile", if (store.qaHidden) "Hidden" else if (store.qaTarget == null) "Empty" else QuickAction.label(store)) { go(QuickActionActivity::class.java) }
+            link("Quick action tile", if (store.qaHidden) "Hidden" else QuickAction.label(store)) { go(QuickActionActivity::class.java) }
+        }
+        act.card(col, "Ask AI page") {
+            link("Answers", if (ApiKey.isSet(store)) "Claude, with your API key" else "Get replies on the page with your own API key") { go(AnswersActivity::class.java) }
+            toggle("AI papers and news", "From Hugging Face and Hacker News, when you open the page", store.aiReading) { store.aiReading = it }
         }
         act.card(col, "You") {
             link("Name in the greeting", store.userName.ifEmpty { "None" }, false) { nameDialog(act) }
@@ -65,6 +69,7 @@ object Flavor {
         }
         act.card(col, "Tiffin") {
             link("Permissions", "${Ask.entries.count { it.on(act) }} of ${Ask.entries.size} on") { go(PermissionsActivity::class.java) }
+            link("Backup", "Save or restore your layout and settings") { go(BackupActivity::class.java) }
             link("About", "Version ${versionOf(act)}") { go(AboutActivity::class.java) }
         }
     }
@@ -140,10 +145,10 @@ var Store.qaLabel: String
 var Store.qaIcon: String
     get() = sp.getString("qaIcon", "") ?: ""
     set(v) = sp.edit().putString("qaIcon", v).apply()
-/** "http…" = a web link; "app:<key>" = an app; "sc:<package>/<id>@<user>" = an app's shortcut; null = not set. */
+/** "http…" = a web link; "app:<key>" = an app; "sc:<package>/<id>@<user>" = an app's shortcut; "do:<name>" = something Tiffin does itself. */
 var Store.qaTarget: String?
-    get() = sp.getString("qaTarget", null)
+    get() = sp.getString("qaTarget", "do:ai")
     set(v) = sp.edit().putString("qaTarget", v).apply()
 var Store.qaName: String
-    get() = sp.getString("qaName", "") ?: ""
+    get() = sp.getString("qaName", "Ask AI") ?: ""
     set(v) = sp.edit().putString("qaName", v).apply()
