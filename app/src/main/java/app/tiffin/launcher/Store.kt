@@ -52,12 +52,17 @@ class Store private constructor(val ctx: Context) {
     val items = ArrayList<Item>()
     @Volatile var version = 0
 
-    init {
+    init { reload() }
+
+    /** Reads the layout again, for example after a backup was put back. */
+    @Synchronized fun reload() {
+        items.clear()
         try {
             val arr = JSONArray(sp.getString("items", "[]"))
             for (i in 0 until arr.length()) items.add(Item.from(arr.getJSONObject(i)))
         } catch (_: Exception) {
         }
+        version++
     }
 
     @Synchronized fun save() {
@@ -159,6 +164,16 @@ class Store private constructor(val ctx: Context) {
         get() = sp.getBoolean("aqiSensitive", false)
         set(v) = sp.edit().putBoolean("aqiSensitive", v).apply()
 
+    /** True once the user has dragged things into place. Tiles then keep their spot and size. */
+    var arranged: Boolean
+        get() = sp.getBoolean("arranged", false)
+        set(v) = sp.edit().putBoolean("arranged", v).apply()
+
+    /** Column and row of the quick action tile when the user arranges the home screen. */
+    var qaCell: IntArray
+        get() = intArrayOf(sp.getInt("qaCol", -1), sp.getInt("qaRow", -1))
+        set(v) = sp.edit().putInt("qaCol", v[0]).putInt("qaRow", v[1]).apply()
+
     // ---- App drawer ----
     /** Bumped whenever a drawer setting, shelf or hidden app changes, so the drawer knows to refresh. */
     var drawerVersion: Int
@@ -237,7 +252,7 @@ class Store private constructor(val ctx: Context) {
 
     /** Adds a pinned or legacy shortcut to the home screen as a small tile. */
     fun addShortcutItem(item: Item): Boolean {
-        item.container = "home"; item.tier = 0; item.base = 0
+        item.container = "home"; item.tier = 0; item.base = 0; item.col = -1; item.row = -1
         items.add(item); save()
         return true
     }

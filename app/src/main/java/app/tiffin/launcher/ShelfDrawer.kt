@@ -43,6 +43,9 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         fun onDrawerSettings()
         fun onSearchTapped()
         fun onHit(h: Hit)
+        /** The assistant a search can be handed to, or null when there is none. */
+        fun assistant(): String?
+        fun onPauseWork(on: Boolean)
         fun onDrawerProgress(p: Float)
         fun onDrawerOpened()
         fun onDrawerClosed()
@@ -85,7 +88,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         visibility = GONE
     }
     private val pill = FrameLayout(act).apply { background = GlassDrawable(look, act.dp(25f)) }
-    private val field = SearchField(act, pal, "Search apps, contacts, maths, money").apply {
+    private val field = SearchField(act, pal, "Search, calculate or ask AI").apply {
         background = null
         setTextColor(look.text); setHintTextColor(withAlpha(look.text, 0x99))
         highlightColor = 0x558FC2FF
@@ -201,11 +204,16 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
     fun rebuild() {
         stale = false
         val work = WorkHours.active(store)
-        val list = ShelfBuilder.build(store, model, usage, work)
-        val apps = AppRepo.visible(store).map { it to AlphaStrip.of(it.label) }
+        val every = AppRepo.visible(store)
+        val hasWork = every.any { it.work }
+        if (!hasWork && AppRepo.complete) workTab = false
+        val mine = if (hasWork) every.filter { it.work == workTab } else every
+        showTabs(hasWork)
+        val list = ShelfBuilder.build(store, model, usage, work, mine)
+        val apps = mine.map { it to AlphaStrip.of(it.label) }
             .sortedWith(compareBy<Pair<AppEntry, Char>> { it.second == '#' }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.first.label })
         val sig = buildString {
-            append(work).append(Fresh.signature())
+            append(work).append(workTab).append(Fresh.signature())
             for (s in list) { append('|').append(s.id).append(s.shelf.name).append(s.group); for (a in s.apps) append(',').append(System.identityHashCode(a)) }
             append('|').append(apps.size)
             for (a in apps) append(',').append(System.identityHashCode(a.first))
@@ -231,6 +239,57 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
     fun iconChanged() {
         signature = ""
         rebuild()
+    }
+
+    // ---- personal and work
+
+    private var workTab = false
+    private val tabs = LinearLayout(act).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = GONE }
+    private val tabNames = listOf("Personal", "Work profile").mapIndexed { i, s ->
+        text(act, s, 14f, look.text, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(act.dpi(18), 0, act.dpi(18), 0)
+            setOnClickListener { pickTab(i == 1) }
+        }
+    }
+    private val pauseWork = text(act, "", 13f, ACCENT, true).apply {
+        gravity = Gravity.CENTER
+        setPadding(act.dpi(16), 0, act.dpi(16), 0)
+        background = ripple(look.press, rect(0x1FFFFFFF, act.dp(18f)))
+        setOnClickListener { host.onPauseWork(!Profiles.paused(act)) }
+    }
+
+    private fun showTabs(on: Boolean) {
+        tabs.visibility = if (on) VISIBLE else GONE
+        if (!on) return
+        tabNames.forEachIndexed { i, t ->
+            val sel = (i == 1) == workTab
+            t.background = if (sel) rect(ACCENT, act.dp(18f)) else null
+            t.setTextColor(if (sel) ON_ACCENT else look.sub)
+            t.isSelected = sel
+        }
+        pauseWork.visibility = if (workTab) VISIBLE else GONE
+        pauseWork.text = if (Profiles.paused(act)) "Turn on" else "Pause"
+        pauseWork.contentDescription = if (Profiles.paused(act)) "Turn work apps on" else "Pause work apps"
+    }
+
+    private fun pickTab(work: Boolean) {
+        if (work == workTab) return
+        if (!workTab) saveSpot()
+        workTab = work
+        holdStill()
+        rebuild()
+        if (work) { shelfPlace.goTo(); letterPlace.goTo() } else loadPlaces()
+    }
+
+    /** Work was paused, woken, added or removed. */
+    fun workChanged() { signature = ""; rebuild() }
+
+    /** Redraws the notification dots. */
+    fun dotsChanged() {
+        for (l in listOf(shelfList, allList)) for (i in 0 until l.childCount) l.getChildAt(i).let { v ->
+            if (v is ViewGroup) for (j in 0 until v.childCount) v.getChildAt(j).invalidate() else v.invalidate()
+        }
     }
 
     private fun arrange(list: List<ShelfUi>): List<Row> {
@@ -330,13 +389,19 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         { id -> if (id.length == 1) AlphaStrip.closest(id[0], letterAt.keys)?.let { letterAt[it] } ?: -1 else all.indexOfFirst { it.key == id } })
 
     fun saveSpot() {
-        if (rows.isEmpty()) return
+        if (rows.isEmpty() || workTab) return
         shelfPlace.read(); letterPlace.read()
         val known = model.shelves.mapTo(HashSet()) { it.id }
         val o = JSONObject().put("page", if (byLetter) SHELVES else basePage).put("open", JSONArray(open.filter { it in known }))
         shelfPlace.save(o, "shelf"); letterPlace.save(o, "app")
         val s = o.toString()
         if (s != store.drawerSpot) store.drawerSpot = s
+    }
+
+    private fun loadPlaces() {
+        val o = try { JSONObject(store.drawerSpot ?: "{}") } catch (_: Exception) { JSONObject() }
+        shelfPlace.load(o, "shelf"); letterPlace.load(o, "app")
+        shelfPlace.refilled(); letterPlace.refilled()
     }
 
     private fun loadSpot() {
@@ -516,8 +581,9 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
             val found = Search.local(store, m, s, u, q)
             if (found.isNotEmpty()) main.post { if (my == token) deliver(q, found) }
             val people = if (Search.canReadContacts(act)) Search.contacts(act, q) else emptyList()
-            val whole = (found + people).ifEmpty { listOf(Hit.Nothing(q.trim())) }
-            if (people.isNotEmpty() || found.isEmpty()) main.post { if (my == token) deliver(q, whole) }
+            val ask = host.assistant()?.let { listOf(Hit.Ask(q.trim(), it)) } ?: emptyList()
+            val whole = (found + people).ifEmpty { listOf(Hit.Nothing(q.trim())) } + ask
+            main.post { if (my == token) deliver(q, whole) }
         }
     }
 
@@ -540,7 +606,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         // Enter may arrive before the last letter was searched for.
         val top = if (hitsFor == q) hits.firstOrNull() else Search.local(store, model, searchable(), usage, q).firstOrNull()
             ?: (if (Search.canReadContacts(act)) Search.contacts(act, q).firstOrNull() else null)
-        pick(top ?: return)
+        pick(if (top is Hit.Nothing) hits.firstOrNull { it is Hit.Ask } ?: return else top ?: return)
     }
 
     private fun pick(h: Hit) {
@@ -635,6 +701,7 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         field.reset()
         show(basePage, false)
         focus = null
+        if (workTab) pickTab(false)
         host.onDrawerClosed()
         if (stale) rebuild()
         refresh()
@@ -762,6 +829,10 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
         bar.addView(gear, LinearLayout.LayoutParams(act.dpi(50), act.dpi(50)).apply { marginStart = act.dpi(10) })
         header.addView(workLabel, LinearLayout.LayoutParams(-2, -2))
         header.addView(bar, LinearLayout.LayoutParams(-1, -2).apply { marginStart = act.dpi(14); marginEnd = act.dpi(14) })
+        for (t in tabNames) tabs.addView(t, LinearLayout.LayoutParams(-2, act.dpi(36)).apply { marginEnd = act.dpi(4) })
+        tabs.addView(View(act), LinearLayout.LayoutParams(0, 1, 1f))
+        tabs.addView(pauseWork, LinearLayout.LayoutParams(-2, act.dpi(36)))
+        header.addView(tabs, LinearLayout.LayoutParams(-1, -2).apply { setMargins(act.dpi(14), act.dpi(10), act.dpi(14), 0) })
         sheet.addView(header, LinearLayout.LayoutParams(-1, -2))
         sheet.addView(pages, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = act.dpi(10) })
 

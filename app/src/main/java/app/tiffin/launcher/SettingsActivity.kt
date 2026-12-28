@@ -39,8 +39,16 @@ class SettingsActivity : PageActivity() {
 
     private fun main(col: LinearLayout) {
         card(col, "Home screen tiles") {
-            stepper("Big tiles", "Your most used apps", store.bigCount, 0..4) { store.bigCount = it }
-            stepper("Medium tiles", "The next most used", store.medCount, 0..9) { store.medCount = it }
+            choice("Layout", listOf("By use", "My own"), if (store.arranged) 1 else 0) { i ->
+                if (i == 1 && !store.arranged) { store.homeItems().forEach { it.col = -1; it.row = -1 }; store.qaCell = intArrayOf(-1, -1) }
+                store.arranged = i == 1
+                store.save(); build()
+            }
+            if (store.arranged) row("Drag to arrange", "Hold a tile on the home screen and move it. Holding it still opens its menu, where you can set its size")
+            else {
+                stepper("Big tiles", "Your most used apps", store.bigCount, 0..4) { store.bigCount = it }
+                stepper("Medium tiles", "The next most used", store.medCount, 0..9) { store.medCount = it }
+            }
             toggle("Themed icons", "One colour glyphs that match your wallpaper", store.themed) { store.themed = it; store.touchDrawer() }
         }
         card(col, "Weather") {

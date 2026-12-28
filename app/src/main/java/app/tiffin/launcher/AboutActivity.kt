@@ -13,10 +13,11 @@ class AboutActivity : PageActivity() {
         col.addView(text(this, "Version ${versionOf(this)}", 15f, look.sub).apply { gravity = Gravity.CENTER; setPadding(0, dpi(4), 0, dpi(14)) }, LinearLayout.LayoutParams(-1, -2))
         card(col, "Data") {
             link("Rates by Exchange Rate API", "exchangerate-api.com") { web("https://www.exchangerate-api.com") }
+            link("AI papers and news", "Hugging Face daily papers, and Hacker News search by Algolia") { web("https://huggingface.co/papers") }
             link("Weather and air quality data by Open-Meteo", "open-meteo.com, under CC BY 4.0") { web("https://open-meteo.com/") }
         }
         card(col, "Privacy") {
-            row("No account, no ads, no tracking", "Tiffin only goes online for the weather, air quality, city search and exchange rates. Everything else stays on this phone.")
+            row("No account, no ads, no tracking", "Tiffin only goes online for the weather, air quality, city search, exchange rates, and the AI news list if you switch it on. Everything else stays on this phone.")
         }
         card(col, "Open source") {
             link("Tiffin source code", "MIT licence, on GitHub") { web("https://github.com/Ha-roun/tiffin-launcher") }

@@ -79,6 +79,17 @@
                 android:resource="@xml/lock_service" />
         </service>
 
+        <!-- Notification dots: which apps have something waiting, never what it says -->
+        <service
+            android:name=".BadgeService"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <!-- Legacy broadcast used by older apps to add a shortcut -->
         <receiver
             android:name=".InstallShortcutReceiver"
@@ -94,6 +105,7 @@
         <activity android:name=".QuickActionActivity" android:exported="false" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize" android:theme="@style/Theme.Tiffin.Settings" />
         <activity android:name=".CityActivity" android:exported="false" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize" android:theme="@style/Theme.Tiffin.Settings" />
         <activity android:name=".PermissionsActivity" android:exported="false" android:screenOrientation="portrait" android:theme="@style/Theme.Tiffin.Settings" />
+        <activity android:name=".BackupActivity" android:exported="false" android:screenOrientation="portrait" android:theme="@style/Theme.Tiffin.Settings" />
         <activity android:name=".AboutActivity" android:exported="false" android:screenOrientation="portrait" android:theme="@style/Theme.Tiffin.Settings" />
     </application>
 </manifest>

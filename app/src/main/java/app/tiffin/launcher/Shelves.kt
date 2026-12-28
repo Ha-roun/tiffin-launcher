@@ -196,13 +196,14 @@ object WorkHours {
 
 object ShelfBuilder {
     /** Puts every app on its shelf, sorted by use, in the order the drawer shows them. */
-    fun build(store: Store, model: ShelfModel, usage: UsageSnapshot, work: Boolean): List<ShelfUi> {
-        val apps = AppRepo.visible(store)
-        val byUse = compareByDescending<AppEntry> { usage.rank(it.pkg) }.thenByDescending { usage.today[it.pkg] ?: 0L }
+    fun build(store: Store, model: ShelfModel, usage: UsageSnapshot, work: Boolean, apps: List<AppEntry>): List<ShelfUi> {
+        // Android only tells an app how long the apps of its own profile were used.
+        val workApps = apps.isNotEmpty() && apps.all { it.work }
+        val byUse = compareByDescending<AppEntry> { if (it.work) store.launchCount(it.useKey).toLong() else usage.rank(it.pkg) }.thenByDescending { if (it.work) 0L else usage.today[it.pkg] ?: 0L }
             .thenBy(String.CASE_INSENSITIVE_ORDER) { it.label }
         val on = apps.groupBy { model.shelfOf(it) }
         fun ui(s: Shelf): ShelfUi {
-            val list = if (s.id == ShelfModel.MOST) mostUsed(apps, usage, store.shelfCols * 2) else (on[s.id] ?: emptyList()).sortedWith(byUse)
+            val list = if (s.id == ShelfModel.MOST) if (workApps) emptyList() else mostUsed(apps, usage, store.shelfCols * 2) else (on[s.id] ?: emptyList()).sortedWith(byUse)
             val group = when {
                 !work -> 1
                 s.id == ShelfModel.WORK -> 0
@@ -212,7 +213,7 @@ object ShelfBuilder {
             return ShelfUi(s, list, group, group == 2)
         }
         return model.shelves.filter { !it.hidden }.map { ui(it) }
-            .filter { it.apps.isNotEmpty() || it.shelf.custom }
+            .filter { it.apps.isNotEmpty() || it.shelf.custom && !workApps }
             .sortedBy { it.group }
     }
 

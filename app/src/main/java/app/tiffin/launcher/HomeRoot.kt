@@ -12,7 +12,7 @@ import kotlin.math.abs
 
 /**
  * Root of the home screen. Detects the launcher gestures (swipe up for the drawer, swipe down for
- * notifications, long-press on empty space) without stealing taps and scrolls from the views inside.
+ * notifications, sideways for Discover and the AI page, long-press on empty space, dragging a held icon) without stealing taps and scrolls from the views inside.
  */
 class HomeRoot(ctx: Context) : FrameLayout(ctx) {
     interface Listener {
@@ -23,7 +23,14 @@ class HomeRoot(ctx: Context) : FrameLayout(ctx) {
         fun onSwipeUpMove(dy: Float)
         fun onSwipeUpEnd(dy: Float, vy: Float)
         fun onSwipeDown()
-        fun onSwipeRight()
+        /** A sideways swipe began. [right] is a finger moving right. Return false to ignore it. */
+        fun onSideStart(right: Boolean): Boolean
+        fun onSideMove(dx: Float)
+        fun onSideEnd(dx: Float, vx: Float)
+        /** An icon that was being held (see [armDrag]) started to move. */
+        fun onDragStart(x: Float, y: Float)
+        fun onDragMove(x: Float, y: Float)
+        fun onDragEnd(x: Float, y: Float, cancelled: Boolean)
         fun onEmptyLongPress(x: Float, y: Float)
         fun onEmptyDoubleTap()
         fun placing(): Boolean
@@ -40,9 +47,16 @@ class HomeRoot(ctx: Context) : FrameLayout(ctx) {
     private var downTime = -1L
     private var tracking = false
     private var hTrack = false
+    private var sideOk = true
     private var swiping = false
     private var swipeUp = false
-    private var swipeRight = false
+    private var side = false
+    private var armed = false
+    private var dragging = false
+    private var holdX = 0f
+    private var holdY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
     private var fired = false
     private var vt: VelocityTracker? = null
     private var placeDown = false
@@ -51,6 +65,30 @@ class HomeRoot(ctx: Context) : FrameLayout(ctx) {
     private var lastTapY = 0f
     private val doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout().toLong()
     private val doubleTapSlop = ViewConfiguration.get(ctx).scaledDoubleTapSlop
+
+    /** Call from a long press: if the same finger now moves, the held icon is dragged. */
+    fun armDrag() { if (downTime >= 0 && vt != null) { armed = true; holdX = lastX; holdY = lastY } }
+
+    /** Drops whatever is held, for example when the phone is locked in the middle of a drag. */
+    fun cancelDrag() { if (dragging) { dragging = false; listener?.onDragEnd(lastX, lastY, true) }; armed = false }
+
+    /** Follows a held icon. Returns true while it is being dragged. */
+    private fun dragTrack(ev: MotionEvent): Boolean {
+        lastX = ev.x; lastY = ev.y
+        if (!armed) return false
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging && (abs(ev.x - holdX) > slop || abs(ev.y - holdY) > slop)) { dragging = true; listener?.onDragStart(ev.x, ev.y) }
+                if (dragging) listener?.onDragMove(ev.x, ev.y)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                armed = false
+                if (dragging) { dragging = false; listener?.onDragEnd(ev.x, ev.y, ev.actionMasked == MotionEvent.ACTION_CANCEL); end(); return true }
+                end()
+            }
+        }
+        return dragging
+    }
 
     private val lp = Runnable {
         if (!swiping) {
@@ -61,15 +99,16 @@ class HomeRoot(ctx: Context) : FrameLayout(ctx) {
     }
 
     private fun begin(ev: MotionEvent) {
-        if (ev.downTime == downTime) return
+        if (ev.actionMasked != MotionEvent.ACTION_DOWN || ev.downTime == downTime) return
         downTime = ev.downTime
         downX = ev.x; downY = ev.y
-        swiping = false; swipeUp = false; swipeRight = false; fired = false; placeDown = false
+        swiping = false; swipeUp = false; side = false; armed = false; dragging = false; lastX = ev.x; lastY = ev.y; fired = false; placeDown = false
         vt?.recycle(); vt = VelocityTracker.obtain()
         val l = listener
         l?.onTouchStart()
         tracking = l != null && l.gesturesEnabled() && !l.placing() && !scrollerAt(ev.rawX, ev.rawY)
         hTrack = l != null && l.gesturesEnabled() && !l.placing()
+        sideOk = !scrollerAt(ev.rawX, ev.rawY, true)
         placeDown = l?.placing() == true
     }
 
@@ -79,17 +118,17 @@ class HomeRoot(ctx: Context) : FrameLayout(ctx) {
         tracking = false; hTrack = false; swiping = false; placeDown = false
     }
 
-    /** True if a vertically scrollable view (e.g. a list widget) is under the touch. */
-    private fun scrollerAt(rx: Float, ry: Float): Boolean = scrollerIn(this, rx.toInt(), ry.toInt())
+    /** True if a scrollable view (e.g. a list widget) is under the touch: one that scrolls down, or [across]. */
+    private fun scrollerAt(rx: Float, ry: Float, across: Boolean = false): Boolean = scrollerIn(this, rx.toInt(), ry.toInt(), across)
 
-    private fun scrollerIn(v: View, x: Int, y: Int): Boolean {
+    private fun scrollerIn(v: View, x: Int, y: Int, across: Boolean): Boolean {
         if (v.visibility != VISIBLE) return false
         val r = Rect(); val loc = IntArray(2)
         v.getLocationOnScreen(loc)
         r.set(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
         if (!r.contains(x, y)) return false
-        if (v !== this && v.canScrollVertically(1)) return true
-        if (v is ViewGroup) for (i in v.childCount - 1 downTo 0) if (scrollerIn(v.getChildAt(i), x, y)) return true
+        if (v !== this && (if (across) v.canScrollHorizontally(1) || v.canScrollHorizontally(-1) else v.canScrollVertically(1))) return true
+        if (v is ViewGroup) for (i in v.childCount - 1 downTo 0) if (scrollerIn(v.getChildAt(i), x, y, across)) return true
         return false
     }
 
@@ -107,15 +146,15 @@ class HomeRoot(ctx: Context) : FrameLayout(ctx) {
                         swiping = true
                         swipeUp = dy < 0
                         if (swipeUp) listener?.onSwipeUpStart()
-                    } else if (dx > 1.5f * slop && dx > 1.2f * abs(dy)) {
-                        // A swipe right of any length or speed opens Discover, wherever on the home screen it starts.
-                        swiping = true; swipeRight = true; hTrack = false; tracking = false
-                        listener?.onSwipeRight()
+                    } else if (sideOk && abs(dx) > 1.5f * slop && abs(dx) > 1.2f * abs(dy)) {
+                        hTrack = false; tracking = false
+                        if (listener?.onSideStart(dx > 0) == true) { swiping = true; side = true; downX = ev.x }
                     }
                 }
                 if (swiping) {
                     if (swipeUp) listener?.onSwipeUpMove(dy)
-                    else if (!swipeRight && dy > downThreshold && tracking) {
+                    else if (side) listener?.onSideMove(ev.x - downX)
+                    else if (dy > downThreshold && tracking) {
                         tracking = false
                         listener?.onSwipeDown()
                     }
@@ -125,10 +164,14 @@ class HomeRoot(ctx: Context) : FrameLayout(ctx) {
                 if (swiping && swipeUp) {
                     vt?.computeCurrentVelocity(1000)
                     listener?.onSwipeUpEnd(ev.y - downY, vt?.yVelocity ?: 0f)
+                } else if (swiping && side) {
+                    vt?.computeCurrentVelocity(1000)
+                    listener?.onSideEnd(ev.x - downX, vt?.xVelocity ?: 0f)
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
                 if (swiping && swipeUp) listener?.onSwipeUpEnd(ev.y - downY, 0f)
+                else if (swiping && side) listener?.onSideEnd(0f, 0f)
             }
         }
         val s = swiping
@@ -150,11 +193,14 @@ class HomeRoot(ctx: Context) : FrameLayout(ctx) {
             if (placeDown) return true
         }
         begin(ev)
+        if (dragTrack(ev)) return true
+        if (armed) return false
         return track(ev)
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         begin(ev)
+        if (dragTrack(ev) || armed) return true
         if (placeDown) {
             if (ev.actionMasked == MotionEvent.ACTION_UP) {
                 val x = ev.x; val y = ev.y
