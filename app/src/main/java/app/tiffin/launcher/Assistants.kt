@@ -85,7 +85,7 @@ var Store.aiApp: String?
     get() = sp.getString("aiApp", null)
     set(v) = sp.edit().putString("aiApp", v).apply()
 var Store.aiReading: Boolean
-    get() = sp.getBoolean("aiReading", true)
+    get() = sp.getBoolean("aiReading", false)
     set(v) = sp.edit().putBoolean("aiReading", v).apply()
 var Store.prompts: List<SavedPrompt>
     get() = try {
