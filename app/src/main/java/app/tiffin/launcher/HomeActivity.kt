@@ -897,7 +897,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             Intent("com.samsung.intent.action.WALLPAPER_SETTING"),
             Intent().setComponent(ComponentName("com.samsung.android.app.dressroom", "com.samsung.android.app.dressroom.presentation.settings.WallpaperSettingActivity"))
         )
-        for (i in tries) {
+        for (i in tries + Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Wallpaper")) {
             try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return } catch (e: Exception) { Log.w(TAG, "wallpaper intent failed: $i", e) }
         }
         val pick = Intent(Intent.ACTION_PICK).setType("image/*")
@@ -956,6 +956,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         if (!feed.openDiscoverApp()) toast("Google app not found")
     }
     private var lastDiscover = 0L
+
     override fun onEmptyLongPress(x: Float, y: Float) {
         val rl = IntArray(2); root.getLocationOnScreen(rl)
         val r = Rect(rl[0] + x.toInt(), rl[1] + y.toInt(), rl[0] + x.toInt(), rl[1] + y.toInt())

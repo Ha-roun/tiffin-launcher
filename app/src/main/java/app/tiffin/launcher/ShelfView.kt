@@ -55,7 +55,10 @@ object Fresh {
     @Volatile private var keys: Set<String> = emptySet()
     fun load() {
         val since = System.currentTimeMillis() - DAYS
-        keys = AppRepo.apps.filter { try { it.info.firstInstallTime > since } catch (_: Exception) { false } }.mapTo(HashSet()) { it.key }
+        val apps = AppRepo.apps
+        val new = apps.filter { try { it.info.firstInstallTime > since } catch (_: Exception) { false } }.mapTo(HashSet()) { it.key }
+        // On a phone that was just set up nearly everything is new, and a dot on every icon says nothing.
+        keys = if (new.size > apps.size / 5) emptySet() else new
     }
     fun has(e: AppEntry) = e.key in keys
     fun signature() = keys.hashCode()

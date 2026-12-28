@@ -100,7 +100,10 @@ fun showWidgetPicker(act: Activity, pal: Pal, awm: AppWidgetManager, only: Strin
                 img.setImageDrawable(try { p.loadIcon(act, 0) } catch (_: Exception) { null })
                 img.layoutParams = LinearLayout.LayoutParams(act.dpi(56), act.dpi(56))
             }
-            val imgBox = FrameLayout(act)
+            // Previews are see-through and drawn in black or in white, so they get a middle grey that shows both.
+            val imgBox = FrameLayout(act).apply {
+                if (pv != null) { background = rect(0xFF7B808C.toInt(), act.dp(12f)); setPadding(act.dpi(10), act.dpi(10), act.dpi(10), act.dpi(10)) }
+            }
             imgBox.addView(img, FrameLayout.LayoutParams(if (pv != null) -1 else act.dpi(56), if (pv != null) -2 else act.dpi(56)).apply { gravity = Gravity.CENTER })
             card.addView(imgBox, LinearLayout.LayoutParams(-1, -2))
             card.addView(text(act, p.loadLabel(pm), 15f, pal.onSurface, true).apply { setPadding(0, act.dpi(10), 0, 0); gravity = Gravity.CENTER })
