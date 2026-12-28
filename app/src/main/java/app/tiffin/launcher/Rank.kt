@@ -115,6 +115,7 @@ object Rank {
      * settings, so extra apps join as small tiles. Pinned tiles keep their size. Returns true if anything changed.
      */
     private fun assign(store: Store, order: Comparator<Item>): Boolean {
+        if (store.arranged) return false
         val apps = store.homeItems().filter { it.type == "app" }
         val pinned = apps.filter { it.pinned }
         val bigSlots = max(0, store.bigCount - pinned.count { it.tier == 2 })
@@ -142,6 +143,7 @@ object Rank {
 
     /** Lets go of the newest pins when a tile count is set below the number of tiles pinned to that size. */
     fun trimPins(store: Store) {
+        if (store.arranged) return
         var changed = false
         for ((tier, count) in listOf(2 to store.bigCount, 1 to store.medCount)) {
             for (it in store.homeItems().filter { it.type == "app" && it.pinned && it.tier == tier }.drop(count)) { it.pinned = false; changed = true }

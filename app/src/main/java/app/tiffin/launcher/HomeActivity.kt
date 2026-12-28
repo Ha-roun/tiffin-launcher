@@ -332,6 +332,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     override fun onStop() {
         super.onStop()
         try { host.stopListening() } catch (_: Exception) {}
+        root.cancelDrag()
         // coming back from Drawer settings lands in the drawer again; from an app, on the home screen
         if (drawer.isOpen && !keepDrawer) drawer.close(false)
         dismissMenu()
@@ -654,6 +655,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     private fun populate(animate: Boolean) {
         rebuildBento(animate)
         populateDock()
+        if (dragItem == null && !dragCentre) { keepCells(); bento.first = null }
         builtVersion = store.version
     }
 
@@ -676,6 +678,9 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     }
 
     private fun rebuildBento(animate: Boolean) {
+        if (store.arranged && !bento.arranged) adoptCells()
+        bento.arranged = store.arranged
+        val own = store.arranged
         val items = store.homeItems()
         val dayHash = Rank.dayKey(System.currentTimeMillis()).hashCode() and 0x7fff
         val kinds = intArrayOf(TileView.COOKIE, TileView.CLOVER, TileView.SOFT)
@@ -685,7 +690,8 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         for (item in items) {
             if (item.type == "widget") {
                 val v = widgetView(item) ?: continue
-                entries.add(BentoEntry("w${item.id}", v, item.spanX.coerceIn(1, 6), item.spanY.coerceIn(1, 6), widget = true))
+                entries.add(BentoEntry("w${item.id}", v, item.spanX.coerceIn(1, 6), item.spanY.coerceIn(1, 6), widget = true, col = item.col, row = item.row))
+                v.visibility = if (item === dragItem) View.INVISIBLE else View.VISIBLE
                 continue
             }
             if (item.type == "app" && AppRepo.find(item.pkg, item.cls, item.user) == null) continue
@@ -703,15 +709,17 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             tile.label = labelFor(item)
             tile.pinned = item.pinned
             tile.usage = if (mode == TileView.BIG && item.type == "app") Rank.usageText(this, store, item) else ""
+            tile.visibility = if (item === dragItem) View.INVISIBLE else View.VISIBLE
             tile.setTier(mode, kind, animate)
             val (sx, sy) = when (mode) { TileView.BIG -> 2 to 2; TileView.MEDIUM -> 2 to 1; else -> 1 to 1 }
-            entries.add(BentoEntry("a${item.id}", tile, sx, sy))
+            entries.add(BentoEntry("a${item.id}", tile, sx, sy, col = if (own) item.col else -1, row = if (own) item.row else -1))
         }
         tiles.keys.retainAll(live)
         centre.refresh()
         if (centre.shown) {
             centre.view.setTier(TileView.CENTRE, TileView.RECT, false)
-            entries.add(BentoEntry("centre", centre.view, 2, 1, reserved = true))
+            centre.view.visibility = if (dragCentre) View.INVISIBLE else View.VISIBLE
+            entries.add(BentoEntry("centre", centre.view, 2, 1, reserved = !own, col = if (own) centreCell[0] else -1, row = if (own) centreCell[1] else -1))
         }
         bento.setEntries(entries, animate)
         bentoBuilt = true
@@ -820,6 +828,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     /** `tier` null hands the size back to the launcher. */
     private fun pinSize(item: Item, tier: Int?) {
+        if (store.arranged) { item.tier = tier ?: 0; bento.first = "a${item.id}"; commitRebuild(); return }
         if (tier == null) item.pinned = false
         else {
             val cap = when (tier) { 2 -> store.bigCount; 1 -> store.medCount; else -> Int.MAX_VALUE }
@@ -976,6 +985,216 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     override fun onPauseWork(on: Boolean) { if (!Profiles.pause(this, on)) toast("Android didn't allow that") }
 
+    // ---- dragging things into place
+
+    private class Spot(val i: Item, val c: String, val col: Int, val row: Int, val tier: Int)
+    private sealed class Target {
+        object Away : Target()
+        class Dock(val slot: Int) : Target()
+        class Home(val col: Int, val row: Int) : Target()
+        fun same(o: Target?) = this === o || (this is Dock && o is Dock && slot == o.slot) || (this is Home && o is Home && col == o.col && row == o.row)
+    }
+
+    private var heldItem: Item? = null
+    private var heldApp: AppEntry? = null
+    private var heldView: View? = null
+    private var heldCentre = false
+
+    private var dragItem: Item? = null
+    private var dragCentre = false
+    private var dragNew = false
+    private var before: List<Spot> = emptyList()
+    private var centreCell = intArrayOf(-1, -1)
+    private var centreBefore = intArrayOf(-1, -1)
+    private var wasArranged = false
+    private var target: Target? = null
+    private var ghost: ImageView? = null
+    private var bin: TextView? = null
+    private var grabX = 0f
+    private var grabY = 0f
+
+    /** Something is being held. If the finger moves now, it is dragged; if it lifts, its menu stays. */
+    private fun hold(item: Item?, app: AppEntry?, v: View?, quick: Boolean = false) {
+        heldItem = item; heldApp = app; heldView = v; heldCentre = quick
+        root.armDrag()
+    }
+
+    private fun spanOf(i: Item?): IntArray = when {
+        i == null -> intArrayOf(2, 1)
+        i.type == "widget" -> intArrayOf(i.spanX.coerceIn(1, 6), i.spanY.coerceIn(1, 6))
+        i.tier == 2 -> intArrayOf(2, 2)
+        i.tier == 1 -> intArrayOf(2, 1)
+        else -> intArrayOf(1, 1)
+    }
+
+    /** Takes over the places the tiles have on screen, so going from the automatic layout to the user's own moves nothing. */
+    private fun adoptCells() {
+        centreCell = store.qaCell
+        val cells = bento.cells()
+        for (i in store.homeItems()) if (i.row < 0) cells[keyOf(i)]?.let { i.col = it[0]; i.row = it[1] }
+        if (centreCell[1] < 0) cells["centre"]?.let { centreCell = it }
+    }
+
+    private fun keyOf(i: Item) = (if (i.type == "widget") "w" else "a") + i.id
+
+    /** Saves the places the grid gave to things that had none, or that had to move aside. */
+    private fun keepCells() {
+        if (!store.arranged) return
+        val cells = bento.cells()
+        var changed = false
+        for (i in store.homeItems()) cells[keyOf(i)]?.let { if (i.col != it[0] || i.row != it[1]) { i.col = it[0]; i.row = it[1]; changed = true } }
+        cells["centre"]?.let { centreCell = it; if (!it.contentEquals(store.qaCell)) store.qaCell = it }
+        if (changed) store.save()
+    }
+
+    override fun onDragStart(x: Float, y: Float) {
+        val v = heldView
+        val app = heldApp
+        dismissMenu()
+        wasArranged = store.arranged
+        if (!store.arranged) {
+            for (i in store.homeItems()) { i.col = -1; i.row = -1 }
+            store.qaCell = intArrayOf(-1, -1)
+            adoptCells()
+            store.arranged = true
+            bento.arranged = true
+        }
+        val at = heldItem ?: app?.let { a -> store.homeItems().firstOrNull { it.type == "app" && it.pkg == a.pkg && it.cls == a.cls && it.user == a.serial } }
+        dragNew = at == null && !heldCentre
+        before = store.items.map { Spot(it, it.container, it.col, it.row, it.tier) }
+        centreBefore = centreCell
+        dragCentre = heldCentre
+        dragItem = if (heldCentre) null else at ?: Item(store.nextId(), "app", "drag", -1, -1).apply { pkg = app!!.pkg; cls = app.cls; user = app.serial }.also { store.items.add(it) }
+        // A picture of the thing follows the finger; the thing itself is hidden until it lands.
+        val shot: Drawable? = if (app != null) IconCache.forApp(this, app, pal, store.themed) else v?.takeIf { it.width > 0 }?.let {
+            val b = android.graphics.Bitmap.createBitmap(it.width, it.height, android.graphics.Bitmap.Config.ARGB_8888)
+            it.draw(android.graphics.Canvas(b)); BitmapDrawable(resources, b)
+        }
+        val gw = if (app != null) dpi(56) else v?.width ?: dpi(56)
+        val gh = if (app != null) dpi(56) else v?.height ?: dpi(56)
+        val o = IntArray(2); overlay.getLocationOnScreen(o)
+        if (app != null || v == null) { grabX = gw / 2f; grabY = gh / 2f } else {
+            val p = AppRepo.rectOf(v)
+            grabX = (x + o[0] - p.left).coerceIn(0f, gw.toFloat()); grabY = (y + o[1] - p.top).coerceIn(0f, gh.toFloat())
+        }
+        ghost = ImageView(this).apply { setImageDrawable(shot); alpha = 0.94f; pivotX = grabX; pivotY = grabY }.also {
+            overlay.addView(it, FrameLayout.LayoutParams(gw, gh))
+            it.x = x - grabX; it.y = y - grabY
+            it.animate().scaleX(1.08f).scaleY(1.08f).setDuration(120).start()
+        }
+        bin = text(this, if (dragNew) "Cancel" else if (dragCentre) "Hide" else "Remove", 15f, look.text, true).apply {
+            gravity = Gravity.CENTER; background = GlassDrawable(Look(false), dp(24f), strong = true); setTextColor(Color.WHITE)
+            alpha = 0f; translationY = -dp(20f)
+        }.also {
+            overlay.addView(it, FrameLayout.LayoutParams(dpi(170), dpi(48), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = sysTop + dpi(6) })
+            it.animate().alpha(1f).translationY(0f).setDuration(160).start()
+        }
+        bento.quick = true
+        target = null
+        if (drawer.isOpen) drawer.close(true)
+    }
+
+    override fun onDragMove(x: Float, y: Float) {
+        val g = ghost ?: return
+        g.x = x - grabX; g.y = y - grabY
+        val now = targetAt(x, y)
+        if (now.same(target)) return
+        val first = target == null
+        target = now
+        if (!first) root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        preview(now)
+    }
+
+    private fun targetAt(x: Float, y: Float): Target {
+        if (y < sysTop + dp(62f)) return Target.Away
+        val r = IntArray(2); root.getLocationOnScreen(r)
+        val d = AppRepo.rectOf(dock)
+        if (!dragCentre && dragItem?.type != "widget" && y + r[1] > d.top - dp(12f)) {
+            val slot = ((x + r[0] - d.left - dp(8f)) / ((d.width() - dp(16f)) / Store.DOCK)).toInt().coerceIn(0, Store.DOCK - 1)
+            return Target.Dock(slot)
+        }
+        val b = AppRepo.rectOf(bento)
+        val s = spanOf(dragItem)
+        val px = bento.sizeOf(s[0], s[1])
+        // Measured from the middle of the tile, so it lands where it looks like it will.
+        val g = ghost!!
+        val cx = g.x + g.layoutParams.width / 2f + r[0] - b.left
+        val cy = g.y + g.layoutParams.height / 2f + r[1] - b.top
+        val c = bento.cellAt(cx - px[0] / 2, cy - px[1] / 2, s[0], s[1])
+        return Target.Home(c[0], c[1])
+    }
+
+    private fun putBack() {
+        for (s in before) { s.i.container = s.c; s.i.col = s.col; s.i.row = s.row; s.i.tier = s.tier }
+        centreCell = centreBefore
+    }
+
+    /** Shows how things would lie if the finger were lifted now. */
+    private fun preview(t: Target) {
+        putBack()
+        val item = dragItem
+        bin?.background = if (t is Target.Away) rect(0xF2C5402F.toInt(), dp(24f)) else GlassDrawable(Look(false), dp(24f), strong = true)
+        for (s in 0 until Store.DOCK) dock.getChildAt(s).background = if (t is Target.Dock && t.slot == s) rect(look.press, dp(22f)) else null
+        when (t) {
+            is Target.Home -> {
+                if (item != null) { if (item.container != "home") item.tier = 0; item.container = "home"; item.col = t.col; item.row = t.row; bento.first = keyOf(item) }
+                else { centreCell = intArrayOf(t.col, t.row); bento.first = "centre" }
+            }
+            else -> if (item != null) { item.container = "drag"; bento.first = null }
+        }
+        rebuildBento(true)
+        populateDock()
+    }
+
+    override fun onDragEnd(x: Float, y: Float, cancelled: Boolean) {
+        val t = if (cancelled) null else target
+        val item = dragItem
+        val key = item?.let { keyOf(it) } ?: "centre"
+        var remove: Item? = null
+        var hideTile = false
+        when {
+            t is Target.Home -> {
+                val cells = bento.cells()
+                for (i in store.homeItems()) cells[keyOf(i)]?.let { i.col = it[0]; i.row = it[1] }
+                cells["centre"]?.let { centreCell = it; store.qaCell = it }
+            }
+            t is Target.Dock && item != null -> {
+                val was = before.firstOrNull { it.i === item }
+                val there = store.dockItem(t.slot)
+                putBack()
+                if (there != null && there !== item) {
+                    if (was?.c == "dock") there.col = was.col else { there.container = "home"; there.tier = 0; there.col = was?.col ?: -1; there.row = was?.row ?: -1 }
+                }
+                item.container = "dock"; item.col = t.slot; item.row = 0
+            }
+            else -> {
+                putBack()
+                if (dragNew) store.items.remove(item) else if (t is Target.Away) { if (item != null) remove = item else hideTile = true }
+                if (!wasArranged) { store.arranged = false; bento.arranged = false }
+            }
+        }
+        for (s in 0 until Store.DOCK) dock.getChildAt(s).background = null
+        val firstTime = !wasArranged && store.arranged
+        bin?.let { b -> b.animate().alpha(0f).setDuration(120).withEndAction { overlay.removeView(b) }.start() }
+        bin = null
+        bento.quick = false
+        bento.first = if (t is Target.Home) key else null
+        val g = ghost; ghost = null
+        target = null; before = emptyList(); heldItem = null; heldApp = null; heldView = null; heldCentre = false
+        fun land() {
+            dragItem = null; dragCentre = false
+            if (hideTile) { store.qaHidden = true; toast("Quick action hidden. Bring it back in Launcher settings") }
+            if (remove != null) removeItem(remove) else { store.save(); populate(true) }
+            if (firstTime) toast("Tiles now stay where you put them")
+        }
+        val to = if (t is Target.Home) bento.spotOf(key) else null
+        if (g == null || to == null) { g?.let { overlay.removeView(it) }; land(); return }
+        val b = AppRepo.rectOf(bento); val r = IntArray(2); root.getLocationOnScreen(r)
+        val tile = !(dragNew || before.isNotEmpty())
+        g.animate().x(b.left - r[0] + to.centerX() - g.width / 2f).y(b.top - r[1] + to.centerY() - g.height / 2f)
+            .scaleX(1f).scaleY(1f).setDuration(if (tile) 150 else 130).withEndAction { land(); overlay.removeView(g) }.start()
+    }
+
     override fun onEmptyLongPress(x: Float, y: Float) {
         val rl = IntArray(2); root.getLocationOnScreen(rl)
         val r = Rect(rl[0] + x.toInt(), rl[1] + y.toInt(), rl[0] + x.toInt(), rl[1] + y.toInt())
@@ -1022,6 +1241,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         entries.add(MenuEntry("Move to shelf") { shelfMenu(e, anchor) })
         entries.add(MenuEntry("Hide") { hideApp(e) })
         entries.add(MenuEntry("App info") { AppRepo.appInfo(this, e) })
+        hold(null, e, null)
         showMenu(anchor, entries, e.label)
     }
 
@@ -1287,17 +1507,18 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             widgetsEntry(e)?.let { entries.add(it) }
         }
         entries.add(MenuEntry("Remove from home") { removeItem(item) })
-        if (item.type == "app") entries.add(MenuEntry("Pin size") {
+        if (item.type == "app") entries.add(MenuEntry(if (store.arranged) "Size" else "Pin size") {
             fun size(label: String, tier: Int?): MenuEntry {
-                val on = if (tier == null) !item.pinned else item.pinned && item.tier == tier
+                val on = if (store.arranged) item.tier == tier else if (tier == null) !item.pinned else item.pinned && item.tier == tier
                 return MenuEntry(if (on) "$label  ✓" else label) { pinSize(item, tier) }
             }
-            showMenu(anchor, listOf(size("Big", 2), size("Medium", 1), size("Small", 0), size("Automatic, by use", null)), "Pin size")
+            showMenu(anchor, listOfNotNull(size("Big", 2), size("Medium", 1), size("Small", 0), if (store.arranged) null else size("Automatic, by use", null)), if (store.arranged) "Size" else "Pin size")
         })
         if (e != null) {
             entries.add(MenuEntry("Hide") { hideApp(e, item) })
             entries.add(MenuEntry("App info") { AppRepo.appInfo(this, e) })
         }
+        hold(item, null, v)
         showMenu(anchor, entries, labelFor(item).ifEmpty { null })
     }
 
@@ -1315,13 +1536,15 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             entries.add(MenuEntry("Hide") { hideApp(e, item) })
             entries.add(MenuEntry("App info") { AppRepo.appInfo(this, e) })
         }
+        hold(item, null, v)
         showMenu(AppRepo.rectOf(v), entries, labelFor(item).ifEmpty { null })
     }
 
     private fun widgetMenu(item: Item, v: View) {
         v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        hold(item, null, v)
         showMenu(AppRepo.rectOf(v), listOf(
-            MenuEntry("Resize") { pickWidgetSize { sx, sy -> item.spanX = sx; item.spanY = sy; commitRebuild() } },
+            MenuEntry("Resize") { pickWidgetSize { sx, sy -> item.spanX = sx; item.spanY = sy; bento.first = keyOf(item); commitRebuild() } },
             MenuEntry("Remove") { removeItem(item) }
         ))
     }
@@ -1345,7 +1568,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     private fun addToHome(e: AppEntry) {
         if (store.homeItems().any { it.type == "app" && it.pkg == e.pkg && it.user == e.serial }) { toast("Already on the home screen"); return }
-        val it = Item(store.nextId(), "app", "home", 0, 0).apply { pkg = e.pkg; cls = e.cls; user = e.serial; tier = 0; base = 0 }
+        val it = Item(store.nextId(), "app", "home", -1, -1).apply { pkg = e.pkg; cls = e.cls; user = e.serial; tier = 0; base = 0 }
         store.items.add(it)
         commitRebuild()
     }
@@ -1419,7 +1642,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     }
 
     private fun placeWidget(id: Int) {
-        val it = Item(store.nextId(), "widget", "home", 0, 0).apply { spanX = pendingSx; spanY = pendingSy; widgetId = id }
+        val it = Item(store.nextId(), "widget", "home", -1, -1).apply { spanX = pendingSx; spanY = pendingSy; widgetId = id }
         store.items.add(it)
         commitRebuild()
     }
