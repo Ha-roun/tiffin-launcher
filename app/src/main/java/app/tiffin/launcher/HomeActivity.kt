@@ -1066,6 +1066,43 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     override fun onPauseWork(on: Boolean) { if (!Profiles.pause(this, on)) toast("Android didn't allow that") }
 
+    // ---- quick actions
+
+    fun quickMenu(v: View) {
+        val list = with(QuickAction) { store.qaMore }.mapTo(ArrayList()) { m -> MenuEntry(m.name, readable(QuickAction.iconOf(this, pal, look.text, m.target))) { centre.open(v, m.target) } }
+        if (list.isNotEmpty()) list.add(MenuEntry("", sep = true))
+        list.add(MenuEntry("Edit quick actions") { centre.edit() })
+        hold(null, null, v, true)
+        showMenu(AppRepo.rectOf(v), list, "Quick actions")
+    }
+
+    private var torchOn = false
+
+    /** The quick actions Tiffin does itself. */
+    fun quickDo(what: String) {
+        when (what) {
+            "do:ai" -> openAi()
+            "do:voice" -> { openAi(); speakPrompt() }
+            "do:lens" -> openLens()
+            "do:discover" -> { curtain.night = isNight; curtain.settle(true, 0f) }
+            "do:timer" -> if (!launchFirst(Intent(AlarmClock.ACTION_SET_TIMER), Intent(AlarmClock.ACTION_SHOW_TIMERS))) toast("Clock app not found")
+            "do:event" -> if (!launchFirst(Intent(Intent.ACTION_INSERT, android.provider.CalendarContract.Events.CONTENT_URI))) toast("No calendar app found")
+            "do:torch" -> try {
+                val cm = getSystemService(android.hardware.camera2.CameraManager::class.java)
+                val id = cm.cameraIdList.first { cm.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
+                // The torch may have been switched in quick settings, so its real state is asked for first.
+                cm.registerTorchCallback(mainExecutor, object : android.hardware.camera2.CameraManager.TorchCallback() {
+                    override fun onTorchModeChanged(c: String, on: Boolean) {
+                        if (c != id) return
+                        cm.unregisterTorchCallback(this)
+                        torchOn = !on
+                        try { cm.setTorchMode(id, torchOn) } catch (_: Exception) { toast("The camera is using the light") }
+                    }
+                })
+            } catch (_: Exception) { toast("This phone has no torch") }
+        }
+    }
+
     // ---- dragging things into place
 
     private class Spot(val i: Item, val c: String, val col: Int, val row: Int, val tier: Int)
