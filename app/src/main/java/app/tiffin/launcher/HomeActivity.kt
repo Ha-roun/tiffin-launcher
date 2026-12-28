@@ -249,6 +249,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             addAction(Intent.ACTION_MANAGED_PROFILE_AVAILABLE); addAction(Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE)
             addAction(Intent.ACTION_MANAGED_PROFILE_ADDED); addAction(Intent.ACTION_MANAGED_PROFILE_REMOVED); addAction(Intent.ACTION_MANAGED_PROFILE_UNLOCKED)
         }, RECEIVER_EXPORTED)
+        Badges.onChange = { ui.post { if (!isDestroyed) showBadges() } }
         if (late) worker.execute {
             AppRepo.load(applicationContext)
             ui.post { if (!isDestroyed) { if (dropUninstalled()) populate(false); drawer.refresh(); if (ai.isOpen) ai.showApps() } }
@@ -329,6 +330,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         super.onDestroy()
         try { AppRepo.launcherApps(this).unregisterCallback(packages) } catch (_: Exception) {}
         try { unregisterReceiver(profiles) } catch (_: Exception) {}
+        Badges.onChange = null
         ui.removeCallbacksAndMessages(null)
         worker.shutdown()
     }
@@ -733,6 +735,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             tile.label = labelFor(item)
             tile.pinned = item.pinned
             tile.usage = if (mode == TileView.BIG && item.type == "app") Rank.usageText(this, store, item) else ""
+            tile.badge = Badges.has(item.pkg, item.user) && item.type == "app"
             tile.visibility = if (item === dragItem) View.INVISIBLE else View.VISIBLE
             tile.setTier(mode, kind, animate)
             val (sx, sy) = when (mode) { TileView.BIG -> 2 to 2; TileView.MEDIUM -> 2 to 1; else -> 1 to 1 }
@@ -769,6 +772,10 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
                 val img = ImageView(this).apply { setImageDrawable(iconFor(item)) }
                 holder.contentDescription = labelFor(item)
                 holder.addView(img, FrameLayout.LayoutParams(dpi(40), dpi(40), Gravity.CENTER))
+                holder.addView(View(this).apply {
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Badges.COLOR) }
+                    visibility = if (item.type == "app" && Badges.has(item.pkg, item.user)) View.VISIBLE else View.GONE
+                }, FrameLayout.LayoutParams(dpi(9), dpi(9), Gravity.CENTER).apply { leftMargin = dpi(15); bottomMargin = dpi(15) })
                 holder.setOnClickListener { launchItem(item, img) }
                 holder.setOnLongClickListener { dockMenu(item, slot, holder); true }
             } else {
@@ -1311,6 +1318,15 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         val tile = !(dragNew || before.isNotEmpty())
         g.animate().x(b.left - r[0] + to.centerX() - g.width / 2f).y(b.top - r[1] + to.centerY() - g.height / 2f)
             .scaleX(1f).scaleY(1f).setDuration(if (tile) 150 else 130).withEndAction { land(); overlay.removeView(g) }.start()
+    }
+
+    private fun showBadges() {
+        for (i in store.homeItems()) if (i.type == "app") tiles[i.id]?.badge = Badges.has(i.pkg, i.user)
+        for (s in 0 until Store.DOCK) {
+            val i = store.dockItem(s)
+            (dock.getChildAt(s) as FrameLayout).getChildAt(1)?.visibility = if (i?.type == "app" && Badges.has(i.pkg, i.user)) View.VISIBLE else View.GONE
+        }
+        drawer.dotsChanged()
     }
 
     override fun onEmptyLongPress(x: Float, y: Float) {

@@ -283,9 +283,13 @@ class ShelfDrawer(private val act: Activity, private val store: Store, private v
     }
 
     /** Work was paused, woken, added or removed. */
-    fun workChanged() {
-        signature = ""
-        rebuild()
+    fun workChanged() { signature = ""; rebuild() }
+
+    /** Redraws the notification dots. */
+    fun dotsChanged() {
+        for (l in listOf(shelfList, allList)) for (i in 0 until l.childCount) l.getChildAt(i).let { v ->
+            if (v is ViewGroup) for (j in 0 until v.childCount) v.getChildAt(j).invalidate() else v.invalidate()
+        }
     }
 
     private fun arrange(list: List<ShelfUi>): List<Row> {

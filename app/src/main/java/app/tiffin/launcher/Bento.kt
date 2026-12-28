@@ -40,6 +40,9 @@ class TileView(ctx: Context, private var look: Look) : View(ctx) {
         set(v) { if (field != v) { field = v; invalidate() } }
     var usage: String = ""
         set(v) { if (field != v) { field = v; invalidate() } }
+    /** A small dot by the icon: the app has a notification. */
+    var badge = false
+        set(v) { if (field != v) { field = v; invalidate() } }
     var pinned = false
         set(v) { if (field != v) { field = v; invalidate() } }
 
@@ -180,6 +183,7 @@ class TileView(ctx: Context, private var look: Look) : View(ctx) {
         val h = size / 2
         d.setBounds((cx - h).toInt(), (cy - h).toInt(), (cx + h).toInt(), (cy + h).toInt())
         d.draw(c)
+        if (badge) { fill.color = Badges.COLOR; c.drawCircle(cx + h * 0.78f, cy - h * 0.78f, context.dp(4.5f), fill) }
     }
 
     private fun drawContent(c: Canvas, m: Int) {

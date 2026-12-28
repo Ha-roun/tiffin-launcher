@@ -260,7 +260,8 @@ class ShelfView(ctx: Context, private val look: Look, private val cb: Callbacks)
             val b = cell.bmp ?: iconOf(this, cell.e, st) { cell.bmp = it; invalidate() }.also { cell.bmp = it }
             icon.alpha = (255 * a).toInt()
             if (b != null) { dst.set(cx - half, cy - half, cx + half, cy + half); c.drawBitmap(b, null, dst, icon) }
-            if (cell.fresh) { dot.alpha = icon.alpha; c.drawCircle(cx + iconPx * 0.42f, cy - iconPx * 0.42f, context.dp(if (wide) 4f else 3f), dot) }
+            val waiting = Badges.has(cell.e)
+            if (waiting || cell.fresh) { dot.color = if (waiting) Badges.COLOR else Fresh.DOT; dot.alpha = icon.alpha; c.drawCircle(cx + iconPx * 0.42f, cy - iconPx * 0.42f, context.dp(if (wide) 4f else 3f), dot) }
             if (st.labels) {
                 labelPaint.alpha = (0xE0 * a).toInt()
                 c.drawText(cell.label, cx, top + iconPx + context.dp(if (wide) 5f else 4f) - labelPaint.ascent(), labelPaint)
@@ -469,7 +470,8 @@ class AppCell(ctx: Context, look: Look) : View(ctx) {
         val cy = context.dp(6f) + iconPx / 2f
         val half = iconPx / 2f
         bmp?.let { dst.set(cx - half, cy - half, cx + half, cy + half); c.drawBitmap(it, null, dst, icon) }
-        if (fresh) c.drawCircle(cx + iconPx * 0.42f, cy - iconPx * 0.42f, context.dp(4f), dot)
+        val waiting = entry?.let { Badges.has(it) } == true
+        if (waiting || fresh) { dot.color = if (waiting) Badges.COLOR else Fresh.DOT; c.drawCircle(cx + iconPx * 0.42f, cy - iconPx * 0.42f, context.dp(4f), dot) }
         if (label.isNotEmpty()) c.drawText(label, cx, cy + half + context.dp(6f) - paint.ascent(), paint)
     }
 
