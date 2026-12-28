@@ -52,12 +52,17 @@ class Store private constructor(val ctx: Context) {
     val items = ArrayList<Item>()
     @Volatile var version = 0
 
-    init {
+    init { reload() }
+
+    /** Reads the layout again, for example after a backup was put back. */
+    @Synchronized fun reload() {
+        items.clear()
         try {
             val arr = JSONArray(sp.getString("items", "[]"))
             for (i in 0 until arr.length()) items.add(Item.from(arr.getJSONObject(i)))
         } catch (_: Exception) {
         }
+        version++
     }
 
     @Synchronized fun save() {
