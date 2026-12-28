@@ -18,11 +18,13 @@ import android.os.UserManager
 import android.view.View
 import java.util.Locale
 
-class AppEntry(val info: LauncherActivityInfo, val serial: Long, val label: String) {
+class AppEntry(val info: LauncherActivityInfo, val serial: Long, val label: String, val work: Boolean = false) {
     val pkg: String get() = info.componentName.packageName
     val cls: String get() = info.componentName.className
     val user: UserHandle get() = info.user
     val key: String get() = "$pkg/$cls@$serial"
+    /** What launches are counted under. The same app at work is counted apart. */
+    val useKey: String get() = if (work) "$pkg@$serial" else pkg
     val component: ComponentName get() = info.componentName
 }
 
@@ -46,7 +48,8 @@ object AppRepo {
             val user = um.getUserForSerialNumber(serial) ?: Process.myUserHandle()
             val s = um.getSerialNumberForUser(user)
             try {
-                for (ai in la.getActivityList(pkg, user)) AppEntry(ai, s, ai.label?.toString() ?: pkg).let { out[it.key] = it }
+                val work = Profiles.isWork(ctx, user)
+                for (ai in la.getActivityList(pkg, user)) AppEntry(ai, s, ai.label?.toString() ?: pkg, work).let { out[it.key] = it }
             } catch (_: Exception) {
             }
         }
@@ -58,11 +61,12 @@ object AppRepo {
         val la = ctx.getSystemService(Context.LAUNCHER_APPS_SERVICE) as LauncherApps
         val um = ctx.getSystemService(Context.USER_SERVICE) as UserManager
         val out = ArrayList<AppEntry>()
-        for (u in um.userProfiles) {
+        for (u in la.profiles) {
             val serial = um.getSerialNumberForUser(u)
-            for (ai in la.getActivityList(null, u)) {
+            val work = Profiles.isWork(ctx, u)
+            for (ai in try { la.getActivityList(null, u) } catch (_: Exception) { emptyList() }) {
                 if (ai.componentName.packageName == ctx.packageName) continue
-                out.add(AppEntry(ai, serial, ai.label?.toString() ?: ai.componentName.packageName))
+                out.add(AppEntry(ai, serial, ai.label?.toString() ?: ai.componentName.packageName, work))
             }
         }
         out.sortWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
@@ -81,7 +85,7 @@ object AppRepo {
         val um = ctx.getSystemService(Context.USER_SERVICE) as UserManager
         val serial = um.getSerialNumberForUser(user)
         val fresh = try {
-            launcherApps(ctx).getActivityList(pkg, user).map { AppEntry(it, serial, it.label?.toString() ?: pkg) }
+            launcherApps(ctx).getActivityList(pkg, user).let { l -> val work = Profiles.isWork(ctx, user); l.map { AppEntry(it, serial, it.label?.toString() ?: pkg, work) } }
         } catch (_: Exception) { emptyList() }
         val old = apps.filter { it.pkg == pkg && it.serial == serial }
         if (fresh.isEmpty() && old.isEmpty()) return null
@@ -102,7 +106,8 @@ object AppRepo {
 
     fun find(pkg: String?, cls: String?, serial: Long): AppEntry? =
         apps.firstOrNull { it.pkg == pkg && it.cls == cls && it.serial == serial }
-            ?: apps.firstOrNull { it.pkg == pkg && it.cls == cls }
+            // An app whose main screen was renamed by an update is still the same app, but never the one in another profile.
+            ?: apps.firstOrNull { it.pkg == pkg && it.serial == serial }
 
     fun findByKey(key: String?): AppEntry? = apps.firstOrNull { it.key == key }
 
@@ -271,7 +276,7 @@ object IconCache {
     }
 
     private fun build(ctx: Context, e: AppEntry, pal: Pal, themed: Boolean): Bitmap =
-        render(ctx, rawIcon(ctx, e) ?: e.info.getIcon(0), pal, themed, e.label)
+        render(ctx, rawIcon(ctx, e) ?: e.info.getIcon(0), pal, themed, e.label).let { if (e.work) Profiles.badged(it) else it }
 
     /** One UI hands back an already-themed bitmap; the app's own icon keeps its layers for us to work from. */
     private fun rawIcon(ctx: Context, e: AppEntry): Drawable? = try {

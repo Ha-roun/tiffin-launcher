@@ -241,6 +241,10 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         if (Flavor.ASK_ON_START) askLocationOnce()
         hadUsageAccess = Rank.hasUsageAccess(this)
         AppRepo.launcherApps(this).registerCallback(packages, ui)
+        registerReceiver(profiles, android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_MANAGED_PROFILE_AVAILABLE); addAction(Intent.ACTION_MANAGED_PROFILE_UNAVAILABLE)
+            addAction(Intent.ACTION_MANAGED_PROFILE_ADDED); addAction(Intent.ACTION_MANAGED_PROFILE_REMOVED); addAction(Intent.ACTION_MANAGED_PROFILE_UNLOCKED)
+        }, RECEIVER_EXPORTED)
         if (late) worker.execute {
             AppRepo.load(applicationContext)
             ui.post { if (!isDestroyed) { if (dropUninstalled()) populate(false); drawer.refresh() } }
@@ -267,6 +271,16 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         override fun onPackageChanged(p: String, u: UserHandle) = packageTouched(p, u)
         override fun onPackagesAvailable(p: Array<out String>?, u: UserHandle?, r: Boolean) { if (u != null) p?.forEach { packageTouched(it, u) } }
         override fun onPackagesUnavailable(p: Array<out String>?, u: UserHandle?, r: Boolean) { if (u != null) p?.forEach { packageTouched(it, u) } }
+    }
+
+    /** Work was paused, woken, set up or removed. */
+    private val profiles = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            worker.execute {
+                AppRepo.load(applicationContext)
+                ui.post { if (!isDestroyed) { populate(false); drawer.workChanged() } }
+            }
+        }
     }
 
     private val flushPackages = Runnable {
@@ -310,6 +324,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     override fun onDestroy() {
         super.onDestroy()
         try { AppRepo.launcherApps(this).unregisterCallback(packages) } catch (_: Exception) {}
+        try { unregisterReceiver(profiles) } catch (_: Exception) {}
         ui.removeCallbacksAndMessages(null)
         worker.shutdown()
     }
@@ -644,7 +659,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     /** Drops home and dock items whose app has really been uninstalled, not just switched off or being updated. */
     private fun dropUninstalled(): Boolean {
-        val gone = store.items.filter { it.type == "app" && AppRepo.find(it.pkg, it.cls, it.user) == null && !installed(it.pkg) }
+        val gone = store.items.filter { it.type == "app" && AppRepo.find(it.pkg, it.cls, it.user) == null && !installed(it) }
         if (gone.isEmpty()) return false
         store.items.removeAll(gone.toSet())
         store.save()
@@ -652,10 +667,12 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         return true
     }
 
-    private fun installed(pkg: String?): Boolean = try {
-        packageManager.getApplicationInfo(pkg ?: "", 0); true
+    private fun installed(i: Item): Boolean = try {
+        AppRepo.launcherApps(this).getApplicationInfo(i.pkg ?: "", 0, AppRepo.userByKey(this, i.user)) != null
     } catch (_: PackageManager.NameNotFoundException) {
         false
+    } catch (_: Exception) {
+        true   // a profile that can't be asked right now says nothing about the app
     }
 
     private fun rebuildBento(animate: Boolean) {
@@ -685,7 +702,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
             if (fresh) tile.icon = iconFor(item)
             tile.label = labelFor(item)
             tile.pinned = item.pinned
-            tile.usage = if (mode == TileView.BIG && item.type == "app") Rank.usageText(this, store, item.pkg) else ""
+            tile.usage = if (mode == TileView.BIG && item.type == "app") Rank.usageText(this, store, item) else ""
             tile.setTier(mode, kind, animate)
             val (sx, sy) = when (mode) { TileView.BIG -> 2 to 2; TileView.MEDIUM -> 2 to 1; else -> 1 to 1 }
             entries.add(BentoEntry("a${item.id}", tile, sx, sy))
@@ -703,7 +720,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     private fun refreshUsageText() {
         for (item in store.homeItems()) {
             if (item.type != "app" || item.tier != 2) continue
-            tiles[item.id]?.usage = Rank.usageText(this, store, item.pkg)
+            tiles[item.id]?.usage = Rank.usageText(this, store, item)
         }
     }
 
@@ -822,7 +839,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
         try {
             when (item.type) {
                 "app" -> AppRepo.find(item.pkg, item.cls, item.user)?.let {
-                    item.pkg?.let { p -> store.bumpLaunch(p) }
+                    store.bumpLaunch(it.useKey)
                     AppRepo.launch(this, it, v)
                 }
                 "shortcut" -> {
@@ -957,6 +974,8 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     }
     private var lastDiscover = 0L
 
+    override fun onPauseWork(on: Boolean) { if (!Profiles.pause(this, on)) toast("Android didn't allow that") }
+
     override fun onEmptyLongPress(x: Float, y: Float) {
         val rl = IntArray(2); root.getLocationOnScreen(rl)
         val r = Rect(rl[0] + x.toInt(), rl[1] + y.toInt(), rl[0] + x.toInt(), rl[1] + y.toInt())
@@ -991,7 +1010,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     // ------------------------------------------------------------------ ShelfDrawer.Host
 
     override fun onDrawerApp(e: AppEntry, v: View, at: Rect) {
-        store.bumpLaunch(e.pkg)
+        store.bumpLaunch(e.useKey)
         AppRepo.launch(this, e, v, at)
     }
 
@@ -1107,7 +1126,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
                     ?.setPrimaryClip(android.content.ClipData.newPlainText("Answer", h.copy))
                 toast("Copied")
             }
-            is Hit.App -> { store.bumpLaunch(h.e.pkg); AppRepo.launch(this, h.e, null) }
+            is Hit.App -> { store.bumpLaunch(h.e.useKey); AppRepo.launch(this, h.e, null) }
             is Hit.Person -> launchFirst(Intent(Intent.ACTION_VIEW, h.uri))
             is Hit.Web -> {
                 val q = Uri.encode(h.query)
@@ -1339,7 +1358,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     }
 
     private fun pickApp(title: String, onPick: (AppEntry) -> Unit) {
-        val rows = AppRepo.visible(store).map { PickRow(it.key, it.label, null, IconCache.forApp(this, it, pal, store.themed)) }
+        val rows = AppRepo.visible(store).map { PickRow(it.key, it.label, if (it.work) "Work profile" else null, IconCache.forApp(this, it, pal, store.themed)) }
         showPicker(this, pal, title, rows, false) { sel -> AppRepo.findByKey(sel.firstOrNull())?.let(onPick) }
     }
 
@@ -1369,7 +1388,7 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
     }
 
     private fun pickWidget(e: AppEntry? = null) {
-        showWidgetPicker(this, pal, awm, e?.pkg, e?.label) { p ->
+        showWidgetPicker(this, pal, awm, e?.pkg, e?.label, e?.user) { p ->
             // the widget's own size in cells maps straight onto the 6-column home grid; Resize changes it later
             val (cw, ch) = widgetCells(this, p)
             pendingSx = cw.coerceIn(1, 6); pendingSy = ch.coerceIn(1, 4)
@@ -1380,13 +1399,14 @@ class HomeActivity : Activity(), HomeRoot.Listener, ShelfDrawer.Host {
 
     private fun addWidget(p: AppWidgetProviderInfo) {
         val id = host.allocateAppWidgetId()
-        if (awm.bindAppWidgetIdIfAllowed(id, p.provider)) {
+        if (awm.bindAppWidgetIdIfAllowed(id, p.profile, p.provider, null)) {
             configureOrPlace(id, p)
         } else {
             pendingId = id; pendingProvider = p
             val i = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
                 .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, p.provider)
+                .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER_PROFILE, p.profile)
             try { startActivityForResult(i, REQ_BIND) } catch (e: Exception) { host.deleteAppWidgetId(id); toast("Can't add that widget") }
         }
     }

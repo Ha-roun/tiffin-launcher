@@ -81,6 +81,12 @@ object Rank {
         return if (hasUsageAccess(ctx)) usage(ctx, windowStart(store))[pkg] ?: 0L else store.launchCount(pkg).toLong()
     }
 
+    /** Android doesn't say how long work apps were used, so those are never given another app's time. */
+    private fun score(ctx: Context, store: Store, i: Item): Long =
+        if (i.user == AppRepo.serialOfMe(ctx)) score(ctx, store, i.pkg) else if (hasUsageAccess(ctx)) 0L else store.launchCount("${i.pkg}@${i.user}").toLong()
+
+    fun usageText(ctx: Context, store: Store, i: Item): String = if (i.user == AppRepo.serialOfMe(ctx)) usageText(ctx, store, i.pkg) else "Work"
+
     /** "2h 14m" for screen time, "12 opens" for the fallback count. */
     fun usageText(ctx: Context, store: Store, pkg: String?): String {
         pkg ?: return ""
@@ -127,7 +133,7 @@ object Rank {
 
     /** Ranks the tiles by today's use. Returns true if any tile changed size. */
     fun rerank(ctx: Context, store: Store): Boolean {
-        val scores = store.homeItems().filter { it.type == "app" }.associateWith { score(ctx, store, it.pkg) }
+        val scores = store.homeItems().filter { it.type == "app" }.associateWith { score(ctx, store, it) }
         val changed = assign(store, compareByDescending<Item> { scores[it] ?: 0L }.thenByDescending { it.tier }.thenBy { it.id })
         store.rankTs = System.currentTimeMillis()
         if (changed) store.save()
@@ -145,7 +151,7 @@ object Rank {
 
     /** Fills the configured number of big and medium tiles while keeping the current sizes where it can. */
     fun fillCounts(ctx: Context, store: Store): Boolean {
-        val scores = store.homeItems().filter { it.type == "app" }.associateWith { score(ctx, store, it.pkg) }
+        val scores = store.homeItems().filter { it.type == "app" }.associateWith { score(ctx, store, it) }
         val changed = assign(store, compareByDescending<Item> { it.tier }.thenByDescending { scores[it] ?: 0L }.thenBy { it.id })
         if (changed) store.save()
         return changed
